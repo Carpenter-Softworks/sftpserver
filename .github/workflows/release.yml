@@ -1,0 +1,172 @@
+# A pushed release tag (`make tag`) runs the gates again, publishes the image
+# for amd64 and arm64 and creates the GitHub Release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-rc[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      notes: ${{ steps.check.outputs.notes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # to tell whether the commit is on main
+      - name: Check the tag
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          tag=$GITHUB_REF_NAME
+          head=$(git rev-parse HEAD)
+          num='(0|[1-9][0-9]*)'
+          [[ $tag =~ ^$num\.$num\.$num(-rc$num)?$ ]] ||
+            fail "Tag $tag is not X.Y.Z or X.Y.Z-rcN without leading zeros."
+
+          api=repos/$GITHUB_REPOSITORY
+          ref=$(gh api "$api/git/ref/tags/$tag" --jq '.object | "\(.type) \(.sha)"') ||
+            fail "Cannot read tag $tag from GitHub."
+          read -r type object <<<"$ref"
+          [[ $type == tag ]] || fail "Tag $tag is not annotated."
+          info=$(gh api "$api/git/tags/$object" \
+            --jq '"\(.verification.verified) \(.object.sha) \(.tag)"') ||
+            fail "Cannot read the tag object of $tag from GitHub."
+          read -r verified commit name <<<"$info"
+          [[ $verified == true ]] || fail "GitHub does not verify the signature of tag $tag."
+          [[ $commit == "$head" ]] || fail "Tag $tag does not point at commit $head."
+          [[ $name == "$tag" ]] || fail "Tag $tag was signed under another name."
+
+          git merge-base --is-ancestor "$head" origin/main ||
+            fail "Commit $head is not on main."
+
+          # This token does not see drafts; the publish job checks those.
+          released=$(gh api --paginate "$api/releases" --jq '.[].tag_name') ||
+            fail "Cannot list the releases."
+          ! grep -qxF -- "$tag" <<<"$released" ||
+            fail "Version $tag already has a release; published versions never change."
+
+          # A release candidate uses the section of its final version.
+          version=${tag%-rc*}
+          notes=$(awk -v head="## [$version]" \
+            'index($0, head) == 1 {found = 1; next} /^## |^\[[^]]*\]: / {found = 0} found' \
+            CHANGELOG.md)
+          [[ $notes =~ [^[:space:]] ]] ||
+            fail "CHANGELOG.md has no section '## [$version]' with text in it."
+          delimiter=$(cat /proc/sys/kernel/random/uuid)
+          printf 'notes<<%s\n%s\n%s\n' "$delimiter" "$notes" "$delimiter" >>"$GITHUB_OUTPUT"
+
+  gates:
+    name: gates
+    # zizmor asks for '$/...', which actionlint 1.7.12 and devkit's lint-pins
+    # both reject.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+
+  # No third-party actions here: this job holds a token that can write.
+  publish:
+    name: publish
+    needs: [verify, gates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/carpenter-softworks/sftpserver
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Only a token with write access sees draft releases.
+      - name: Refuse a version that has a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qxF -- "$GITHUB_REF_NAME" <<<"$released"; then
+            echo "::error::Version $GITHUB_REF_NAME already has a release or a draft."
+            exit 1
+          fi
+      - name: Read the helper images
+        id: pins
+        run: |
+          for name in binfmt buildkit buildkit-syft-scanner; do
+            image=$(awk -v t="$name" '$1 == "FROM" && $2 ~ "(^|/)" t ":" {print $2}' \
+              docker/gates.Dockerfile)
+            if [[ -z $image ]]; then
+              echo "::error::$name is not pinned in docker/gates.Dockerfile."
+              exit 1
+            fi
+            echo "$name=$image" >>"$GITHUB_OUTPUT"
+          done
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Set up arm64 emulation
+        env:
+          BINFMT: ${{ steps.pins.outputs.binfmt }}
+        run: docker run --privileged --rm "$BINFMT" --install arm64
+      - name: Create the builder
+        env:
+          BUILDKIT: ${{ steps.pins.outputs.buildkit }}
+        run: docker buildx create --use --driver docker-container --driver-opt "image=$BUILDKIT"
+      - name: Build and push the image
+        id: build
+        env:
+          SBOM_SCANNER: ${{ steps.pins.outputs.buildkit-syft-scanner }}
+        run: |
+          # A release candidate never moves another tag. A final version always moves
+          # latest, so a fix for an older major version would take it back.
+          tags=(--tag "$IMAGE:$GITHUB_REF_NAME")
+          if [[ $GITHUB_REF_NAME != *-rc* ]]; then
+            IFS=. read -r major minor _ <<<"$GITHUB_REF_NAME"
+            tags+=(--tag "$IMAGE:$major.$minor" --tag "$IMAGE:$major" --tag "$IMAGE:latest")
+          fi
+          created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # ghcr.io reads the description of a multi-platform image from the index.
+          docker buildx build \
+            --file docker/Dockerfile \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=mode=max \
+            --sbom="generator=$SBOM_SCANNER" \
+            --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.created=$created" \
+            --annotation "index:org.opencontainers.image.description=SFTP server for integration tests" \
+            "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --push .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ needs.verify.outputs.notes }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          printf '%s\n\nImage: %s\n' "$NOTES" "\`$IMAGE:$GITHUB_REF_NAME@$DIGEST\`" \
+            >"$RUNNER_TEMP/notes.md"
+          flags=()
+          [[ $GITHUB_REF_NAME != *-rc* ]] || flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"

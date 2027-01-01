@@ -39,6 +39,21 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
   `make hooks` installs it as a push hook, once per clone and after each devkit
   bump.
 
+## Releasing
+
+A pushed tag `X.Y.Z` or `X.Y.Z-rcN` starts
+`.github/workflows/release.yml`. Only the maintainer tags: an agent never runs
+`make tag`.
+
+1. Give the version a section in `CHANGELOG.md`, headed `## [X.Y.Z]`, through a
+   pull request. A release candidate uses the section of its final version.
+2. Run `make tag` on an up-to-date `main`. It also accepts other spellings, such
+   as `1.0.0rc1`, which start no release.
+
+After a change to the release workflow or to a Dockerfile, release an `-rcN`
+first: it moves no other tag. After the very first push, somebody with admin
+rights checks that the package is public and linked to the repository.
+
 ## Rules
 
 - devkit is pinned in `devkit.toml`. Never edit `devkitw`: a bump copies the new
