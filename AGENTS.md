@@ -22,7 +22,8 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
   `.dockerignore` excludes every file it does not name.
 - `deploy/`: the Compose files for users. `compose.yml` with its example
-  settings is for tests, `compose.production.yml` for production.
+  settings is for tests, `compose.production.yml` for production, and
+  `compose.shared-folder.yml` is an example to use on top of one of them.
 - `tests/run.sh`: the integration tests. They start throwaway containers of
   the image on random loopback ports and remove them afterwards.
 
@@ -39,8 +40,7 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 - `make test`: builds the image and runs the integration tests. It needs
   Docker with Compose and an OpenSSH client, 8.4 or later. To run single cases,
   name them after `make build`: `tests/run.sh login_ok restart`. `IMAGE`
-  selects another image; the Compose cases need it to be a tag of
-  `ghcr.io/carpenter-softworks/sftpserver`.
+  selects another image.
 - `make gate`: `make lint-repo` and `make test`. Run it before a push.
   `make hooks` installs it as a push hook, once per clone and after each devkit
   bump.

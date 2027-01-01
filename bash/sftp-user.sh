@@ -585,9 +585,12 @@ list)
     ;;
 apply)
     lock
-    # Without a users file there are no users, and sshd still needs the files.
-    # Docker creates a folder there if the file to mount does not exist.
-    [ ! -d "$users" ] || die "$users is a folder, not a file"
+    # Without a users file there are no users, and sshd still needs the account
+    # files. Docker creates a folder there if the file to mount does not exist.
+    if [ ! -f "$users" ]; then
+        [ ! -e "$users" ] && [ ! -L "$users" ] || die "$users is not a file"
+        echo "There is no file $users, and so no users" >&2
+    fi
     prepare_homes "$users" "$users"
     change
     ;;
@@ -674,6 +677,6 @@ remove)
     # failure leaves a user that is still listed
     disable_user
     change delete
-    echo "Removed $SFTP_TARGET. Its files are still in /home/$home/data."
+    echo "Removed $SFTP_TARGET. Their files are still in /home/$home/data."
     ;;
 esac

@@ -31,10 +31,11 @@ esac
 password=${CARPENTER_SFTP_PASSWORD-}
 unset CARPENTER_SFTP_PASSWORD
 
-# Whether PATH or a parent of it is a mount point. The root of the container is
-# none: as "//" it is the start of no path.
+# Whether PATH is a mount point that lasts. A parent does not count: a volume at
+# /etc/ssh would keep the sshd configuration of an old image. Nor does a tmpfs,
+# unless it is read-only, as Kubernetes mounts its secrets.
 has_volume() {
-    awk -v path="$1/" 'index(path, $2 "/") == 1 { found = 1 } END { exit !found }' /proc/mounts
+    awk -v path="$1" '$2 == path && !($3 == "tmpfs" && $4 ~ /^rw/) { found = 1 } END { exit !found }' /proc/mounts
 }
 
 # All of this before anything is written
@@ -44,8 +45,7 @@ if [ "$mode" = production ]; then
     [ -z "${CARPENTER_SFTP_USER-}" ] || refuse "CARPENTER_SFTP_USER $way_out"
     missing=
     has_volume /home || missing=' /home'
-    # The path of the file, since that alone may be mounted
-    has_volume "$users" || missing="$missing /etc/sftpserver"
+    has_volume /etc/sftpserver || has_volume "$users" || missing="$missing /etc/sftpserver"
     has_volume /etc/ssh/keys || missing="$missing /etc/ssh/keys"
     [ -z "$missing" ] || refuse "Production mode needs volumes, or this is lost with the container:$missing"
 fi
@@ -77,8 +77,8 @@ gid=${CARPENTER_SFTP_GID:-1000}
 # The home itself stays root's. Once for each: its users have the same user ID.
 printf '%s\n' "$table" | awk 'NR > 1 && !seen[$3]++ { print $3, $2 }' | while read -r home uid; do
     home=/home/$home
-    # Next to data only what is root's, such as a new volume: a folder of the host
-    # that is mounted there keeps its owner.
+    # Next to data only what is root's, such as a new volume: tests mount folders
+    # of the host there, whose files keep their owner.
     # The exit status misses a failure in all but the last batch of files. The
     # messages are only counted, because they hold names that users chose.
     failures=$({
@@ -100,6 +100,6 @@ names=$(printf '%s\n' "$table" | awk '$NF == "enabled" { printf " %s", $1 }')
 if [ -n "$names" ]; then
     echo "Starting sshd for:$names"
 else
-    echo "Starting sshd without users. Add one with: docker exec -it CONTAINER sftp-user add NAME"
+    echo "Starting sshd, but no user is enabled. Add one with: docker exec -it CONTAINER sftp-user add NAME"
 fi
 exec /usr/sbin/sshd -D -e -f "$config"

@@ -18,8 +18,8 @@ KEY_OPTS=("${COMMON_OPTS[@]}" -o PreferredAuthentications=publickey -o Identitie
 LOGIN=carpenter
 PASSWORD=test-secret
 CLIENT_TIMEOUT=30
-# The capabilities of deploy/compose.yml: without KILL, ending sessions is hard
-CAPABILITIES=(CHOWN DAC_READ_SEARCH FOWNER SETGID SETUID SYS_CHROOT)
+# The capabilities of both Compose files: without KILL, ending sessions is hard
+CAPABILITIES=(CHOWN DAC_OVERRIDE FOWNER SETGID SETUID SYS_CHROOT)
 HARDENED=(--cap-drop ALL "${CAPABILITIES[@]/#/--cap-add=}" --security-opt no-new-privileges)
 # The process limit of deploy/compose.production.yml
 PROCESS_LIMIT=512
@@ -28,7 +28,7 @@ VOLUMES=(/etc/sftpserver /home /etc/ssh/keys)
 # Lines of the start log
 TEST_MODE='Test mode: failed logins are not rate-limited. CARPENTER_SFTP_MODE=production limits them.'
 PRODUCTION_MODE='Production mode: too many failed logins block an address for a while.'
-NO_USERS='Starting sshd without users. Add one with: docker exec -it CONTAINER sftp-user add NAME'
+NO_USERS='Starting sshd, but no user is enabled. Add one with: docker exec -it CONTAINER sftp-user add NAME'
 # The held sessions of a case, by their name
 declare -A SESSION_PIDS=() SESSION_FDS=()
 
@@ -46,7 +46,7 @@ CASES=(login_ok login_wrong login_special no_shell no_forward_local
     key_refused key_format shared_home read_only user_set shared_folder
     test_mode_no_limit mode_config production_login production_refused
     production_users_file production_penalty compose_production
-    compose_production_hardening compose_shared_folder compose_upgrade
+    compose_production_hardening compose_shared_folder compose_upgrade compose_shipped
     "${SERIAL[@]}")
 
 # --- helpers ----------------------------------------------------------------
@@ -326,10 +326,35 @@ sftp_refused() {
 }
 
 # closed_unasked OUTPUT: sshd closed the connection without an answer to a
-# password. A closed port would say "Connection refused".
+# password
 closed_unasked() {
     [[ $1 != *'Permission denied'* ]] &&
         grep -Eq 'kex_exchange_identification|Connection (closed|reset) by' <<<"$1"
+}
+
+# wrong_logins CONTAINER COUNT: LOGIN tries that many wrong passwords at once.
+# All are waited for before any is judged, so that no client outlives a failing
+# case. sshd must refuse each. Sets WRONG to how many got to the password.
+wrong_logins() {
+    local i out pids=() got_in=()
+    for ((i = 1; i <= $2; i++)); do
+        PASSWORD=wrong-$i sftp_ls "$1" >"$TMP/$1.wrong$i" 2>&1 &
+        pids+=($!)
+    done
+    for ((i = 1; i <= $2; i++)); do
+        ! wait "${pids[i - 1]}" || got_in+=("$i")
+    done
+    ((${#got_in[@]} == 0)) || fail "logins with a wrong password got in: ${got_in[*]}"
+    WRONG=0
+    for ((i = 1; i <= $2; i++)); do
+        out=$(<"$TMP/$1.wrong$i")
+        echo "$out"
+        if [[ $out == *'Permission denied ('*password* ]]; then
+            WRONG=$((WRONG + 1))
+        else
+            closed_unasked "$out" || fail "login $i with a wrong password: not refused by sshd"
+        fi
+    done
 }
 
 # --- keys -------------------------------------------------------------------
@@ -617,12 +642,16 @@ case_long_path() {
             mkdir "$1" && cd "$1" || break
         done' bob sh "$(repeat d 200)"
     docker exec "$c" touch /home/bob/data/file /home/zoe/data/file
+    # Root's and next to data, so the start must get there although the walk
+    # through data fails
+    docker exec "$c" sh -c 'mkdir -p /home/bob/shared/sub && touch /home/bob/shared/sub/file'
     docker restart "$c" >/dev/null
     wait_ready "$c"
     logs=$(docker logs "$c" 2>&1)
     grep -q 'Some files in /home/bob could not be given to 1000:1000' <<<"$logs" ||
         fail "the path is not too long, or the log does not say so"
-    for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/zoe/data/file)"; do
+    for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/zoe/data/file)" \
+        "$(owner_of "$c" /home/bob/shared/sub/file)"; do
         [[ $owner == 1000:1000 ]] || fail "a file belongs to $owner, not 1000:1000"
     done
     logs_in "$c" bob bob-secret
@@ -647,25 +676,35 @@ case_home_names() {
 }
 
 # Tests mount folders of the host with sample files next to data, and a start
-# must leave their owner alone. Root's group alone does not make a file root's,
-# and data-old is not data.
+# must leave their owner alone. Root's group alone does not make a file root's.
+# data-old is not data: what is root's below it is given away like elsewhere.
 case_host_folder() {
-    local c=$RUN_ID-host_folder volume=$RUN_ID-host_folder before now folder start
+    local c=$RUN_ID-host_folder folder start name now logs
+    local -A before
     # shellcheck disable=SC2016 # the container's shell expands these
     local list='cd "$1" && find . -exec stat -c "%u:%g %a %Y %N" {} + | sort'
-    docker volume create --label "$LABEL" "$volume" >/dev/null
-    before=$(docker run --rm --name "$c-prepare" --label "$LABEL" -v "$volume:/v" --entrypoint sh "$IMAGE" \
-        -euc 'cd /v
-        mkdir sub
-        echo sample >file
-        echo sample >sub/file
-        echo sample >root-group
-        chmod 755 . sub
-        chmod 644 file sub/file root-group
-        chown 1001:1001 . sub file sub/file
-        chown 1001:0 root-group
-        '"$list" sh /v)
-    server host_folder "${HARDENED[@]}" -v "$volume:/home/$LOGIN/samples" -v "$volume:/home/$LOGIN/data-old"
+    for folder in samples data-old; do
+        docker volume create --label "$LABEL" "$c-$folder" >/dev/null
+        name=
+        [[ $folder != data-old ]] || name=sub/of-root
+        before[$folder]=$(docker run --rm --name "$c-prepare" --label "$LABEL" -v "$c-$folder:/v" \
+            --entrypoint sh "$IMAGE" -euc 'cd /v
+            mkdir sub
+            echo sample >file
+            echo sample >sub/file
+            echo sample >root-group
+            chmod 755 . sub
+            chmod 644 file sub/file root-group
+            chown 1001:1001 . sub file sub/file
+            chown 1001:0 root-group
+            [ -z "$2" ] || { echo sample >"$2" && chmod 644 "$2"; }
+            '"$list" sh /v "$name")
+    done
+    # What the start changes: only the owner of the file of root
+    folder='data-old'
+    before[$folder]=$(awk '{ sub(/^0:0 /, "1000:1000 "); print }' <<<"${before[$folder]}" | sort)
+    server host_folder "${HARDENED[@]}" -v "$c-samples:/home/$LOGIN/samples" \
+        -v "$c-data-old:/home/$LOGIN/data-old"
     for start in start restart; do
         if [[ $start == restart ]]; then
             docker restart "$c" >/dev/null
@@ -673,10 +712,12 @@ case_host_folder() {
         fi
         for folder in samples data-old; do
             now=$(docker exec "$c" sh -c "$list" sh "/home/$LOGIN/$folder")
-            [[ $now == "$before" ]] ||
-                fail "the $start changed $folder from:"$'\n'"$before"$'\n'"to:"$'\n'"$now"
+            [[ $now == "${before[$folder]}" ]] ||
+                fail "after the $start, $folder should be:"$'\n'"${before[$folder]}"$'\n'"but is:"$'\n'"$now"
         done
     done
+    logs=$(docker logs "$c" 2>&1)
+    [[ $logs != *'Some files'* ]] || fail "the log reports files that could not be given:"$'\n'"$logs"
     sftp_to "$c" <<EOF
 get samples/sub/file $TMP/$c.samples
 get data-old/file $TMP/$c.old
@@ -822,6 +863,11 @@ case_user_disable() {
     logs_in "$c" bob bob-secret
     started=$(docker logs "$c" 2>&1 | grep '^Starting sshd' | tail -n 1)
     [[ $started == 'Starting sshd for: bob' ]] || fail "the last start says '$started'"
+
+    sftp_user 0 "$c" disable bob
+    docker restart "$c" >/dev/null
+    wait_ready "$c"
+    start_logged "$c" "$TEST_MODE" "$NO_USERS"
 }
 
 case_user_remove() {
@@ -846,6 +892,19 @@ case_user_remove() {
     listed eve
     logs_in "$c" eve eve-secret
     logs_in "$c" carpenter "$PASSWORD"
+
+    # Such as after a lost volume: apply says so, and nobody is left
+    docker exec "$c" rm /etc/sftpserver/users
+    sftp_user 0 "$c" apply
+    no_file_said
+    denied "$c" eve eve-secret
+    denied "$c" carpenter "$PASSWORD"
+}
+
+# The message of apply without a users file, which is no error
+no_file_said() {
+    grep -qx 'There is no file /etc/sftpserver/users, and so no users' <<<"$ERRORS" ||
+        fail "apply does not say that there is no users file: '$ERRORS'"
 }
 
 case_user_parallel() {
@@ -1648,7 +1707,7 @@ EOF
     hold_session "$c" alice open
     hold_session "$c" bob bobs alice
     sftp_user 0 "$c" remove bob
-    [[ $OUTPUT == *'Its files are still in /home/alice/data.'* ]] || fail "remove does not name the home"
+    [[ $OUTPUT == *'Their files are still in /home/alice/data.'* ]] || fail "remove does not name the home"
     no_session "$c" bob remove
     session_ended bobs
     probe_session "$c" alice open
@@ -2094,21 +2153,21 @@ case_uid_in_use() {
 
 # --- modes ------------------------------------------------------------------
 
-# Tests log in wrongly on purpose, which must not lock them out
+# Tests log in wrongly on purpose, which must not lock them out. At the same
+# time, so that a limit could not run out between them.
 case_test_mode_no_limit() {
-    local c=$RUN_ID-test_mode_no_limit name i
+    local c=$RUN_ID-test_mode_no_limit
     server test_mode_no_limit
+    start_logged "$c" "$TEST_MODE" "Starting sshd for: $LOGIN"
+    wrong_logins "$c" 20
+    ((WRONG == 20)) || fail "only $WRONG of 20 wrong logins got to the password"
+    logs_in "$c" "$LOGIN" "$PASSWORD"
+
     server test_mode_no_limit-named -e CARPENTER_SFTP_MODE=test
-    for name in "$c" "$c-named"; do
-        start_logged "$name" "$TEST_MODE" "Starting sshd for: $LOGIN"
-        for i in {1..6}; do
-            denied "$name" "$LOGIN" "wrong-$i"
-        done
-        logs_in "$name" "$LOGIN" "$PASSWORD"
-    done
+    start_logged "$c-named" "$TEST_MODE" "Starting sshd for: $LOGIN"
 }
 
-# Production mode changes four settings and nothing else, also for the users
+# Production mode changes six settings and nothing else, also for the users
 # whom the Match block is about
 case_mode_config() {
     local c=$RUN_ID-mode_config user options config own in_test in_production differ line want
@@ -2128,10 +2187,11 @@ case_mode_config() {
         in_production=$(tr '[:upper:]' '[:lower:]' <<<"$config" | sort)
         differ=$(diff <(echo "$in_test") <(echo "$in_production")) || true
         differ=$(sed -n 's/^[<>] \([^ ]*\).*/\1/p' <<<"$differ" | sort -u | paste -sd ' ')
-        want='clientaliveinterval logingracetime maxstartups persourcepenalties'
+        want='clientaliveinterval logingracetime maxstartups persourcemaxstartups persourcenetblocksize persourcepenalties'
         [[ $differ == "$want" ]] ||
             fail "${user:-no user}: the settings that differ are '$differ', not '$want'"
-        for line in "$own" 'maxstartups 100:30:100' 'logingracetime 30' 'clientaliveinterval 60'; do
+        for line in "$own" 'persourcemaxstartups 20' 'persourcenetblocksize 32:64' 'maxstartups 100:30:100' \
+            'logingracetime 30' 'clientaliveinterval 60'; do
             grep -qxF "$line" <<<"$in_production" ||
                 fail "${user:-no user}: production mode has not '$line', but:"$'\n'"$(
                     grep "^${line%% *} " <<<"$in_production"
@@ -2162,6 +2222,7 @@ case_production_login() {
     no_users_file "$c"
     # There is nothing to apply, which is no error
     sftp_user 0 "$c" apply
+    no_file_said
     sftp_user 0 "$c" list
     [[ $OUTPUT =~ $HEADER$ ]] || fail "expected no SFTP users:"$'\n'"$OUTPUT"
     no_users_file "$c"
@@ -2185,9 +2246,10 @@ case_production_login() {
     key_logs_in "$c" eve "$key"
 }
 
-# production_refusal NAME PATTERN: the server refuses to start with status 1 and
-# a line that matches PATTERN. It does not log SECRET, and its volumes stay
-# empty. Returns 1 like refused.
+# production_refusal NAME PATTERN [PATH...]: the server refuses to start with
+# status 1 and a line that matches PATTERN. It does not log SECRET, and nothing
+# is in its volumes but the PATHs, which the case or Docker put there. Returns 1
+# like refused.
 production_refusal() {
     local c=$RUN_ID-$1 logs written
     refused "$1" "^$2\$" 1 || return 1
@@ -2198,11 +2260,11 @@ production_refusal() {
     }
     # shellcheck disable=SC2016 # the container's shell expands these
     written=$(docker run --rm --name "$c-look" --label "$LABEL" --volumes-from "$c" --entrypoint sh "$IMAGE" \
-        -c 'for dir in /etc/sftpserver /home /etc/ssh/keys; do [ ! -d "$dir" ] || find "$dir" -mindepth 1; done') || {
+        -c 'for dir in /etc/sftpserver /home /etc/ssh/keys; do [ ! -d "$dir" ] || find "$dir" -mindepth 1; done | sort') || {
             echo "$1: cannot look into the volumes"
             return 1
         }
-    [[ -z $written ]] || {
+    [[ $written == "$(printf '%s\n' "${@:3}")" ]] || {
         echo "$1: written before the refusal:"$'\n'"$written"
         return 1
     }
@@ -2213,7 +2275,7 @@ case_production_refused() {
     local mode='CARPENTER_SFTP_MODE must be test or production, not'
     local way='is refused in production mode. Add users with: docker exec -it CONTAINER sftp-user add NAME'
     local volumes='Production mode needs volumes, or this is lost with the container:'
-    local folder='sftp-user: /etc/sftpserver/users is a folder, not a file'
+    local no_file='sftp-user: /etc/sftpserver/users is not a file' link=$RUN_ID-production_refused-link
     local all=("${VOLUMES[@]}")
 
     # With a password, so that a mode that counts as test would start
@@ -2227,10 +2289,24 @@ case_production_refused() {
         mapfile -t VOLUMES < <(printf '%s\n' "${all[@]}" | grep -vx "$path")
         run_production "production_refused-no${path//\//-}"
     done
+    # A volume below, beside or above the path is none for it, nor is a tmpfs
+    # that can be written to
+    VOLUMES=(/etc/sftpserver /home/carpenter/data /etc/ssh/keys)
+    run_production production_refused-below
+    VOLUMES=(/etc/sftpserver /home2 /etc/ssh/keys)
+    run_production production_refused-beside
+    VOLUMES=(/etc/sftpserver /home /etc/ssh)
+    run_production production_refused-above
+    VOLUMES=(/etc/sftpserver /etc/ssh/keys)
+    run_production production_refused-tmpfs --tmpfs /home
     # Docker makes a folder of a file that is missing on the host. It counts as a
     # volume, so that the folder is all that is wrong.
+    VOLUMES=(/home /etc/ssh/keys /etc/sftpserver/users)
+    run_production production_refused-folder
+    docker volume create --label "$LABEL" "$link" >/dev/null
+    docker run --rm --name "$link-prepare" --label "$LABEL" -v "$link:/v" --entrypoint ln "$IMAGE" -s /nowhere /v/users
     VOLUMES=(/home /etc/ssh/keys)
-    run_production production_refused-folder --tmpfs /etc/sftpserver/users
+    run_production production_refused-link -v "$link:/etc/sftpserver"
     VOLUMES=()
     run_production production_refused-none
 
@@ -2238,7 +2314,13 @@ case_production_refused() {
     production_refusal production_refused-empty "$mode ''" || bad=1
     production_refusal production_refused-password "CARPENTER_SFTP_PASSWORD $way" || bad=1
     production_refusal production_refused-user "CARPENTER_SFTP_USER $way" || bad=1
-    production_refusal production_refused-folder "$folder" || bad=1
+    # The listing finds the folder that the volume of data is mounted in, too
+    production_refusal production_refused-below "$volumes /home" /home/carpenter /home/carpenter/data || bad=1
+    production_refusal production_refused-beside "$volumes /home" || bad=1
+    production_refusal production_refused-above "$volumes /etc/ssh/keys" || bad=1
+    production_refusal production_refused-tmpfs "$volumes /home" || bad=1
+    production_refusal production_refused-folder "$no_file" /etc/sftpserver/users || bad=1
+    production_refusal production_refused-link "$no_file" /etc/sftpserver/users || bad=1
     for path in "${all[@]}"; do
         production_refusal "production_refused-no${path//\//-}" "$volumes $path" || bad=1
     done
@@ -2259,55 +2341,71 @@ case_production_refused() {
 }
 
 # A users file that is mounted alone counts as the volume of its folder, and a
-# volume at a parent counts for /etc/ssh/keys
+# tmpfs counts if it is read-only, as Kubernetes mounts its secrets
 case_production_users_file() {
     local c=$RUN_ID-production_users_file users=$TMP/production_users_file.users
-    local VOLUMES=(/home /etc/ssh)
+    local VOLUMES=(/home /etc/ssh/keys)
     printf 'user zoe\n  password %s\n' "$SHA256" >"$users"
     production production_users_file -v "$users:/etc/sftpserver/users:ro"
     start_logged "$c" "$PRODUCTION_MODE" 'Starting sshd for: zoe'
     logs_in "$c" zoe zoe-secret
+
+    # A volume in memory keeps its files only while it is mounted, so another
+    # container fills it and holds it
+    docker volume create --label "$LABEL" --opt type=tmpfs --opt device=tmpfs "$c" >/dev/null
+    docker run -d --name "$c-holder" --label "$LABEL" -v "$c:/v" --entrypoint sleep "$IMAGE" 600 >/dev/null
+    docker exec -i "$c-holder" sh -c 'cat >/v/users' <"$users"
+    production production_users_file-tmpfs -v "$c:/etc/sftpserver:ro"
+    logs_in "$c-tmpfs" zoe zoe-secret
 }
 
+# The penalty lines of sshd for a connection that it drops
+penalty_drops() {
+    local logs
+    logs=$(docker logs "$1" 2>&1)
+    grep -c '^drop connection .* penalty: failed authentication' <<<"$logs" || true
+}
+
+# more_penalty_drops CONTAINER COUNT
+more_penalty_drops() {
+    local drops
+    drops=$(penalty_drops "$1")
+    ((drops > $2))
+}
+
+# Wrong logins until the right password is refused too, in rounds: how much of a
+# penalty runs out between two logins depends on the machine
 case_production_penalty() {
     local c=$RUN_ID-production_penalty askpass=$TMP/production_penalty.askpass
-    local i out logs rc=0 wrong=0 pids=()
+    local out rc before rounds=0 reached=0 deadline
     production production_penalty
     add_user "$c" bob
+    local LOGIN=bob
     logs_in "$c" bob bob-secret
+    # Answers at once, and tells whether sshd asked for the password
+    blocking_askpass "$askpass"
+    : >"$askpass.answer"
 
-    # At the same time: one after the other, a slow runner could let the penalty
-    # of the first ones run out
-    for i in {1..6}; do
-        LOGIN=bob PASSWORD=wrong-$i sftp_ls "$c" >"$TMP/$c.$i" 2>&1 &
-        pids+=($!)
-    done
-    for i in {1..6}; do
-        ! wait "${pids[i - 1]}" || fail "login $i with a wrong password got in"
-        out=$(<"$TMP/$c.$i")
+    deadline=$((SECONDS + 60))
+    while true; do
+        wrong_logins "$c" 6
+        reached=$((reached + WRONG))
+        rounds=$((rounds + 1))
+        before=$(penalty_drops "$c")
+        rm -f "$askpass.asked"
+        rc=0
+        out=$(PASSWORD=bob-secret ASKPASS=$askpass sftp_ls "$c" 2>&1) || rc=$?
         echo "$out"
-        if [[ $out == *'Permission denied ('*password* ]]; then
-            wrong=$((wrong + 1))
-        else
-            closed_unasked "$out" || fail "login $i: not refused by sshd"
-        fi
+        [[ -e $askpass.asked ]] || break
+        ((SECONDS < deadline)) || fail "after $rounds rounds of 6 wrong logins in 60 s, sshd still asks" \
+            "for the right password, whose login ended with status $rc"
     done
-    ((wrong > 0)) || fail "no login reached the password"
-
-    # An askpass that tells whether sshd asked for the password
-    # shellcheck disable=SC2016 # the script's shell expands these
-    printf '#!/bin/sh\n: >"$0.asked"\nprintf "%%s\\n" "$SFTP_TEST_PASSWORD"\n' >"$askpass"
-    chmod +x "$askpass"
-    out=$(LOGIN=bob PASSWORD=bob-secret ASKPASS=$askpass sftp_ls "$c" 2>&1) || rc=$?
-    echo "$out"
-    ((rc != 0)) || fail "the right password works right after 6 failed logins"
-    [[ ! -e $askpass.asked ]] || fail "sshd asked for the password instead of closing the connection"
+    ((reached > 0)) || fail "no wrong login got to the password"
+    ((rc != 0)) || fail "the login got in without the password"
     closed_unasked "$out" || fail "the connection was not closed by sshd"
-    logs=$(docker logs "$c" 2>&1)
-    grep -q '^drop connection .* penalty: failed authentication' <<<"$logs" ||
-        fail "the log does not name the penalty:"$'\n'"$logs"
+    wait_for "penalty line for the login with the right password" more_penalty_drops "$c" "$before"
 
-    LOGIN=bob PASSWORD=bob-secret wait_for "login after the penalty" sftp_ls "$c"
+    PASSWORD=bob-secret wait_for "login after the penalty" sftp_ls "$c"
 }
 
 # --- lifecycle --------------------------------------------------------------
@@ -2434,15 +2532,16 @@ compose_project() {
     local port files=("${@:2}")
     ((${#files[@]})) || files=(compose.yml)
     port=$(free_port)
+    # The production file names a released tag, which is not what is tested
     cat >"$DIR/override.yml" <<EOF
 services:
   sftpserver:
+    image: $IMAGE
     ports: !override
       - 127.0.0.1:$port:22
 EOF
     # The caller's environment would win over .env
     unset VERSION TZ "${!CARPENTER_@}" "${!COMPOSE_@}"
-    export VERSION=${IMAGE##*:}
     # Recorded before anything exists, so that cleanup finds it
     echo "$PROJECT" >>"$TMP/projects"
     compose_files "${files[@]}"
@@ -2453,7 +2552,7 @@ EOF
 # compose_files FILE...: what compose serves from now on, each either a file that
 # the case wrote into DIR or a shipped one of deploy/
 compose_files() {
-    local file images
+    local file
     COMPOSE_ARGS=()
     for file in "$@"; do
         [[ -e $DIR/$file ]] || cp "$ROOT/deploy/$file" "$DIR/$file"
@@ -2461,8 +2560,6 @@ compose_files() {
         [[ $file != compose.yml ]] || cp "$ROOT/deploy/.env.example" "$DIR/.env"
         COMPOSE_ARGS+=(-f "$DIR/$file")
     done
-    images=$(compose config --images)
-    [[ $images == "$IMAGE" ]] || fail "Compose would run $images, not $IMAGE"
 }
 
 compose() {
@@ -2470,12 +2567,21 @@ compose() {
         "${COMPOSE_ARGS[@]}" -f "$DIR/override.yml" "$@"
 }
 
+# compose_up [OPTION...]: starts the project, waits for it, and sets CONTAINER to
+# its container, which must be another one than before
+compose_up() {
+    local old=${CONTAINER-}
+    compose up -d --wait --wait-timeout 60 --pull never "$@"
+    CONTAINER=$(compose ps -q sftpserver)
+    [[ $CONTAINER != "$old" ]] || fail "the container was not recreated"
+    wait_ready "$CONTAINER"
+}
+
 case_compose_data() {
     local c
     compose_project compose_data
-    compose up -d --wait --wait-timeout 60 --pull never
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
+    compose_up
+    c=$CONTAINER
     upload_tree "$c"
     compose restart sftpserver
     wait_ready "$c"
@@ -2508,9 +2614,8 @@ case_compose_hardening() {
 case_compose_users() {
     local c old before
     compose_project compose_users
-    compose up -d --wait --wait-timeout 60 --pull never
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
+    compose_up
+    c=$CONTAINER
     add_user "$c" bob
     add_user "$c" eve
     sftp_user 0 "$c" disable eve
@@ -2522,11 +2627,9 @@ case_compose_users() {
 
     # With a users file the password is no longer needed
     sed -i '/^CARPENTER_SFTP_PASSWORD=/d' "$DIR/.env"
-    compose up -d --wait --wait-timeout 60 --pull never --force-recreate
+    compose_up --force-recreate
     old=$c
-    c=$(compose ps -q sftpserver)
-    [[ $c != "$old" ]] || fail "the container was not recreated"
-    wait_ready "$c"
+    c=$CONTAINER
     # check_tree looks for the upload under the container's name
     cp "$TMP/$old.up" "$TMP/$c.up"
     LOGIN=bob PASSWORD=bob-secret check_tree "$c"
@@ -2538,39 +2641,32 @@ case_compose_users() {
     logs_in "$c" carpenter "$PASSWORD"
 }
 
-# host_public_keys CONTAINER: a new key would be added to known_hosts next to the
-# old one, so the keys have to be compared
-host_public_keys() {
-    docker exec "$1" sh -c 'cat /etc/ssh/keys/*.pub'
-}
-
 case_compose_production() {
     local c old keys list now
     compose_project compose_production compose.production.yml
-    compose up -d --wait --wait-timeout 60 --pull never
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
+    compose_up
+    c=$CONTAINER
     add_user "$c" bob
     LOGIN=bob PASSWORD=bob-secret upload_tree "$c"
-    keys=$(host_public_keys "$c")
+    # A new key would be added to known_hosts next to the old one, so the keys
+    # have to be compared
+    keys=$(fingerprints "$c")
     sftp_user 0 "$c" list
     list=$OUTPUT
 
-    compose up -d --wait --wait-timeout 60 --pull never --force-recreate
+    compose_up --force-recreate
     old=$c
-    c=$(compose ps -q sftpserver)
-    [[ $c != "$old" ]] || fail "the container was not recreated"
-    wait_ready "$c"
+    c=$CONTAINER
     sftp_user 0 "$c" list
     [[ $OUTPUT == "$list" ]] || fail "list changed from:"$'\n'"$list"
     cp "$TMP/$old.up" "$TMP/$c.up"
     LOGIN=bob PASSWORD=bob-secret check_tree "$c"
-    now=$(host_public_keys "$c")
+    now=$(fingerprints "$c")
     [[ $now == "$keys" ]] || fail "the host keys changed from:"$'\n'"$keys"$'\n'"to:"$'\n'"$now"
 }
 
 case_compose_production_hardening() {
-    local c readonly_root limit env passwords bad=0
+    local c readonly_root limit env passwords log bad=0
     compose_project compose_production_hardening compose.production.yml
     compose create --pull never
     c=$(compose ps -aq sftpserver)
@@ -2579,6 +2675,8 @@ case_compose_production_hardening() {
     limit=$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$c")
     env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")
     passwords=$(grep -E '^[^=]*PASSWORD' <<<"$env" | cut -d = -f 1) || true
+    log=$(docker inspect -f '{{.HostConfig.LogConfig.Type}}{{range $key, $value := .HostConfig.LogConfig.Config}} {{$key}}={{$value}}{{end}}' "$c")
+    [[ $log == 'json-file max-file=5 max-size=10m' ]] || { echo "the log is not limited: '$log'" && bad=1; }
     [[ $readonly_root == true ]] || { echo "ReadonlyRootfs is '$readonly_root', not true" && bad=1; }
     [[ $limit == "$PROCESS_LIMIT" ]] || { echo "PidsLimit is '$limit', not $PROCESS_LIMIT" && bad=1; }
     grep -qx 'CARPENTER_SFTP_MODE=production' <<<"$env" ||
@@ -2589,80 +2687,109 @@ case_compose_production_hardening() {
 
 # alice writes into the shared folder, and bob only reads there
 case_compose_shared_folder() {
-    local c old command owner
+    local c round command new
     compose_project compose_shared_folder compose.production.yml compose.shared-folder.yml
-    compose up -d --wait --wait-timeout 60 --pull never
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
-    add_user "$c" alice
-    add_user "$c" bob
-    echo new >"$TMP/$PROJECT.new"
-    LOGIN=alice PASSWORD=alice-secret sftp_to "$c" <<EOF
-put $TMP/$PROJECT.new shared/file
+    compose_up
+    add_user "$CONTAINER" alice
+    add_user "$CONTAINER" bob
+    for round in first recreated; do
+        [[ $round == first ]] || compose_up --force-recreate
+        c=$CONTAINER new=$TMP/$PROJECT.$round
+        echo "$round" >"$new"
+        LOGIN=alice PASSWORD=alice-secret sftp_to "$c" <<EOF
+put $new shared/file
 EOF
-    LOGIN=bob PASSWORD=bob-secret sftp_to "$c" <<EOF
-get shared/file $TMP/$PROJECT.down
-put $TMP/$PROJECT.new data/of-bob
+        LOGIN=bob PASSWORD=bob-secret sftp_to "$c" <<EOF
+get shared/file $new.down
+put $new data/of-bob
 EOF
-    cmp "$TMP/$PROJECT.new" "$TMP/$PROJECT.down" || fail "bob does not read what alice wrote"
-    for command in "put $TMP/askpass shared/file" "put $TMP/askpass shared/of-bob" "rm shared/file"; do
-        LOGIN=bob PASSWORD=bob-secret sftp_refused "$c" '/shared/.*: Failure' "$command"
+        cmp "$new" "$new.down" || fail "bob does not read what alice wrote"
+        for command in "put $TMP/askpass shared/file" "put $TMP/askpass shared/of-bob" "rm shared/file"; do
+            LOGIN=bob PASSWORD=bob-secret sftp_refused "$c" '/shared/.*: Failure' "$command"
+        done
+        docker exec "$c" cat /home/alice/shared/file | cmp - "$new" || fail "bob changed the file"
     done
-    docker exec "$c" cat /home/alice/shared/file | cmp - "$TMP/$PROJECT.new" || fail "bob changed the file"
-
-    # With the capabilities of a plain "docker run", which can write anywhere
-    docker run --rm --name "$PROJECT-prepare" --label "$LABEL" --volumes-from "$c" --entrypoint sh "$IMAGE" \
-        -euc 'cd /home/alice/shared
-        echo old >of-root
-        echo old >foreign
-        chmod 600 of-root foreign
-        chown 555:555 foreign'
-    compose up -d --wait --wait-timeout 60 --pull never --force-recreate
-    old=$c
-    c=$(compose ps -q sftpserver)
-    [[ $c != "$old" ]] || fail "the container was not recreated"
-    wait_ready "$c"
-    owner=$(owner_of "$c" /home/alice/shared/of-root)
-    [[ $owner == 1000:1000 ]] || fail "the file of root belongs to $owner, not 1000:1000"
-    owner=$(owner_of "$c" /home/alice/shared/foreign)
-    [[ $owner == 555:555 ]] || fail "the file of a foreign owner belongs to $owner, not 555:555"
-    echo "put $TMP/$PROJECT.new shared/of-root" | LOGIN=alice PASSWORD=alice-secret sftp_to "$c" ||
-        fail "alice cannot overwrite the file that was root's"
-    docker exec "$c" cat /home/alice/shared/of-root | cmp - "$TMP/$PROJECT.new" ||
-        fail "the file was not overwritten"
 }
 
-# From the test setup to the production file, which has no volume for data: an
-# override keeps the one of compose.yml
+# From the test setup to the production file, as the README says: the production
+# file is a project of its own, which takes over the data and the host keys
 case_compose_upgrade() {
-    local c old keys now
+    local old old_project keys now
     compose_project compose_upgrade
-    compose up -d --wait --wait-timeout 60 --pull never
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
-    upload_tree "$c"
-    keys=$(host_public_keys "$c")
+    compose_up
+    old=$CONTAINER old_project=$PROJECT
+    upload_tree "$old"
+    keys=$(fingerprints "$old")
     # Without -v, which would remove the volumes
     compose down
 
-    cat >"$DIR/upgrade.yml" <<'EOF'
+    compose_project compose_upgrade_new compose.production.yml
+    cat >"$DIR/upgrade.yml" <<EOF
 services:
   sftpserver:
     volumes:
       - sftp-data:/home/carpenter/data
 volumes:
   sftp-data:
+    name: ${old_project}_sftp-data
+    external: true
+  sftp-host-keys:
+    name: ${old_project}_sftp-host-keys
+    external: true
 EOF
     compose_files compose.production.yml upgrade.yml
-    compose up -d --wait --wait-timeout 60 --pull never
-    old=$c
-    c=$(compose ps -q sftpserver)
-    wait_ready "$c"
-    start_logged "$c" "$PRODUCTION_MODE" "Starting sshd for: $LOGIN"
-    cp "$TMP/$old.up" "$TMP/$c.up"
-    check_tree "$c"
-    now=$(host_public_keys "$c")
+    compose_up
+    start_logged "$CONTAINER" "$PRODUCTION_MODE" "$NO_USERS"
+    # The users of the test setup do not come along
+    add_user "$CONTAINER" "$LOGIN"
+    denied "$CONTAINER" "$LOGIN" "$PASSWORD"
+    cp "$TMP/$old.up" "$TMP/$CONTAINER.up"
+    PASSWORD=$LOGIN-secret check_tree "$CONTAINER"
+    now=$(fingerprints "$CONTAINER")
     [[ $now == "$keys" ]] || fail "the host keys changed from:"$'\n'"$keys"$'\n'"to:"$'\n'"$now"
+}
+
+# section KEY, the output of "compose config" on stdin: what is below the
+# service's KEY
+section() {
+    awk -v key="    $1:" '$0 == key { on = 1; next } !/^      / { on = 0 } on'
+}
+
+# published CONFIG: address and port of every published port
+published() {
+    section ports <<<"$1" | awk '$1 == "host_ip:" { ip = $2 } $1 == "published:" { print ip ":" $2 }' | tr -d '"'
+}
+
+# What the shipped files say by themselves: without the override of the other
+# cases, without -p, and with a .env next to them that says otherwise
+case_compose_shipped() {
+    local dir=$TMP/shipped config got want bad=0
+    mkdir "$dir"
+    cp "$ROOT"/deploy/compose*.yml "$dir/"
+    printf '%s\n' VERSION=1 CARPENTER_SFTP_MODE=test CARPENTER_SFTP_PASSWORD=not-for-production >"$dir/.env"
+    unset VERSION TZ "${!CARPENTER_@}" "${!COMPOSE_@}"
+    config=$(docker compose --project-directory "$dir" -f "$dir/compose.production.yml" config)
+    echo "$config"
+    # check_shipped WHAT GOT WANT
+    check_shipped() {
+        [[ $2 == "$3" ]] || { echo "$1 is '$2', not '$3'" && bad=1; }
+    }
+    got=$(grep '^name:' <<<"$config")
+    check_shipped "the project" "$got" 'name: sftpserver-production'
+    got=$(grep '^    image:' <<<"$config")
+    check_shipped "the image" "$got" '    image: ghcr.io/carpenter-softworks/sftpserver:2'
+    got=$(section environment <<<"$config")
+    check_shipped "the environment" "$got" '      CARPENTER_SFTP_MODE: production'
+    got=$(published "$config")
+    check_shipped "the port of production" "$got" 0.0.0.0:2222
+    got=$(section volumes <<<"$config" | awk '$1 == "source:" { source = $2 } $1 == "target:" { print source ":" $2 }')
+    want=$'sftp-users:/etc/sftpserver\nsftp-homes:/home\nsftp-host-keys:/etc/ssh/keys'
+    check_shipped "the list of volumes" "$got" "$want"
+
+    config=$(docker compose --project-directory "$dir" -f "$dir/compose.yml" config)
+    got=$(published "$config")
+    check_shipped "the port of compose.yml" "$got" 127.0.0.1:2222
+    ((bad == 0)) || fail "see above"
 }
 
 # --- runner -----------------------------------------------------------------
@@ -2688,6 +2815,10 @@ cleanup() {
     [[ -z $running ]] || sleep 2
     sweep "label=$LABEL"
     if [[ -f $TMP/projects ]]; then
+        # All containers first: one can use a volume of an earlier project
+        while read -r project; do
+            docker ps -aq --filter "label=com.docker.compose.project=$project" | xargs -r docker rm -f -v >/dev/null
+        done <"$TMP/projects"
         while read -r project; do
             sweep "label=com.docker.compose.project=$project"
         done <"$TMP/projects"

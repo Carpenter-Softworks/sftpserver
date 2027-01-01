@@ -16,14 +16,17 @@ All notable changes for users of the image are documented here. Versions follow
   (`--read-only`). `sftp-user set` changes both later.
 - Production mode, which `CARPENTER_SFTP_MODE=production` turns on. Too many
   failed logins block an address for a while, and the server does not start with
-  a password in a variable or without volumes. Test mode stays the default.
+  `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`, or without volumes. Test
+  mode stays the default.
 - `deploy/compose.production.yml` runs production mode, with a read-only root
-  filesystem and a limit on the number of processes.
+  filesystem and limits on the processes and the log.
+- The container runs with a read-only root filesystem, if `/run` is a tmpfs and
+  the volumes are mounted.
 - `deploy/compose.shared-folder.yml`, an example of one folder in two homes.
 - The users are kept in `/etc/sftpserver/users`, with hashed passwords. Mount a
   volume at `/etc/sftpserver` to keep them, or a folder with a file of your own.
 - `CARPENTER_SFTP_PASSWORD` can be left unset when there is such a file.
-- The Compose file has two new volumes: `sftp-users` for that file and
+- `deploy/compose.yml` has two new volumes: `sftp-users` for that file and
   `sftp-homes` for the files of added users.
 
 ### Changed
@@ -31,8 +34,8 @@ All notable changes for users of the image are documented here. Versions follow
 - **Breaking:** user names have at most 32 characters and no `$` at the end, and
   `unknown` is reserved.
 - **Breaking:** after a change of `CARPENTER_SFTP_USER`, the user with the old
-  name can still log in if the users are on a volume, as with the new Compose
-  file. `sftp-user remove` ends that.
+  name can still log in if the users are on a volume, as with the new
+  `deploy/compose.yml`. `sftp-user remove` ends that.
 - `CARPENTER_SFTP_GID` applies to every user, and `CARPENTER_SFTP_UID` to every
   user without an ID of their own.
 - A password of more than 256 bytes is refused. Before, nobody could log in with
@@ -42,6 +45,9 @@ All notable changes for users of the image are documented here. Versions follow
   Files of other owners stay as they are, and with `:ro` those of `root` do too.
 - **Breaking:** the group ID of the image's new group `sftpreadonly` is refused
   as `CARPENTER_SFTP_GID`. With it, every user could only read.
+- `deploy/compose.yml` gives the container `DAC_OVERRIDE` in place of
+  `DAC_READ_SEARCH`, which can lead out of a container. Change that in a copy of
+  your own too. The old one keeps working.
 - sshd accepts public keys. A client whose SSH agent holds many of them can fail
   with "Too many authentication failures" before it asks for the password. Turn
   them off in the client with `-o PubkeyAuthentication=no`.

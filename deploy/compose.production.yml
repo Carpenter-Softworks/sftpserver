@@ -1,8 +1,14 @@
 # For production. It needs no .env and holds no secret. Add users with:
 # docker compose -f compose.production.yml exec sftpserver sftp-user add NAME
+
+# A project with volumes of its own, which commands for compose.yml do not reach.
+# A second server on this host needs another name. COMPOSE_PROJECT_NAME, also in
+# a .env, would replace it.
+name: sftpserver-production
+
 services:
   sftpserver:
-    image: ghcr.io/carpenter-softworks/sftpserver:${VERSION:-2}
+    image: ghcr.io/carpenter-softworks/sftpserver:2
     restart: unless-stopped
     environment:
       CARPENTER_SFTP_MODE: production
@@ -11,13 +17,13 @@ services:
     tmpfs:
       - /run:mode=755
     # What the entrypoint, sftp-user and sshd need, and nothing else.
-    # DAC_READ_SEARCH lets the entrypoint look into folders that users made
-    # private.
+    # DAC_OVERRIDE lets the entrypoint look into folders that users made private.
+    # DAC_READ_SEARCH would do too, but can lead out of the container.
     cap_drop:
       - ALL
     cap_add:
       - CHOWN
-      - DAC_READ_SEARCH
+      - DAC_OVERRIDE
       - FOWNER
       - SETGID
       - SETUID
@@ -26,6 +32,13 @@ services:
       - no-new-privileges:true
     # A login in progress takes 2 processes and a session 3
     pids_limit: 512
+    # Anyone who reaches the port can add lines to the log. Leave this out if your
+    # Docker daemon sends logs elsewhere.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     # IPv4 only: clients that come over IPv6 would all have the address of
     # Docker's proxy, and a few failed logins would lock all of them out. A
     # published port is open even if a firewall such as ufw blocks it.

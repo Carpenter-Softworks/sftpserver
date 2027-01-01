@@ -3,12 +3,16 @@
 
 # OpenSSH's own limits: failed logins block their address for a while
 PerSourcePenalties yes
+# Otherwise one address could hold all the slots of MaxStartups
+PerSourceMaxStartups 20
+# An IPv6 client usually has a whole /64 to itself
+PerSourceNetBlockSize 32:64
 # A plain number refuses only beyond it, not at random from the 11th as the
 # default does
 MaxStartups 100
-# A login that does not finish holds one of these slots, by default for 120 s
+# A login that does not finish holds a slot, by default for 120 s
 LoginGraceTime 30
-# A client that vanished is gone after about 3 minutes, not never
+# A client that vanished is gone after 4 minutes
 ClientAliveInterval 60
 
 Include /etc/ssh/sshd_config
