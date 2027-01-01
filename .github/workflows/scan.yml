@@ -1,26 +1,106 @@
-# Scans the released image, since new vulnerabilities become known after a
-# release. A red run means that a patch release is due: a new build takes the
-# current Alpine packages.
+# Scans the released image every day, since new vulnerabilities become known
+# after a release. Findings open an issue: a patch release is due, and a new
+# build takes the current Alpine packages. A red run means that the scan itself
+# is broken. Only amd64 is scanned: one build makes both images with the same
+# packages.
 name: Scan the released image
 
 on:
   schedule:
-    - cron: "23 5 * * 1"
+    - cron: "23 5 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Two runs at once could open the same issue twice.
+concurrency:
+  group: scan
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+
 env:
   IMAGE: ghcr.io/carpenter-softworks/sftpserver:latest
 
 jobs:
+  # The scanner runs here with a token that can only read: its releases were
+  # compromised once.
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      findings: ${{ steps.scan.outputs.findings }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: docker pull "$IMAGE"
-      - run: make scan IMAGE="$IMAGE"
+      # Findings exit 0, so that only a broken scan fails.
+      - name: Scan the image
+        id: scan
+        run: |
+          make -s scan IMAGE="$IMAGE" SCAN_FLAGS="--exit-code 0 --format json" >"$RUNNER_TEMP/scan.json"
+          # No '?' after .Results: without it the scan looked at nothing.
+          # -e fails on an empty file.
+          findings=$(jq -ce '[.Results[].Vulnerabilities[]?
+            | [.PkgName, .VulnerabilityID, .Severity, .InstalledVersion, .FixedVersion]]
+            | unique' "$RUNNER_TEMP/scan.json")
+          echo "findings=$findings" | tee -a "$GITHUB_OUTPUT"
+
+  # No third-party actions here: this job holds a token that can write.
+  report:
+    needs: scan
+    # The warning also has to come when the scan is broken.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FINDINGS: ${{ needs.scan.outputs.findings }}
+        run: |
+          # Anybody can open an issue with the same title, so only those of the
+          # workflow count.
+          open_issue() { # <title> <body>
+            local titles
+            titles=$(gh api --paginate \
+              "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              --jq '.[].title')
+            grep -qxF -- "$1" <<<"$titles" || gh issue create --title "$1" --body "$2"
+          }
+
+          # Nothing from the scanner can format text or mention people.
+          rows=$(jq -r '.[] | map(gsub("[^A-Za-z0-9._:+~-]"; "")) | "| \(join(" | ")) |"' <<<"$FINDINGS")
+          if [[ -n $rows ]]; then
+            open_issue "Release a patch: the published image has fixable vulnerabilities" \
+              "The daily scan found vulnerabilities in \`$IMAGE\` that Alpine has already fixed. A new build takes the current packages, so a patch release is due.
+
+          | Package | Vulnerability | Severity | Installed | Fixed in |
+          | --- | --- | --- | --- | --- |
+          $rows
+
+          Found by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Later scans add nothing here while this issue is open; their findings are in the log of each run.
+
+          Close this issue after the release."
+          fi
+
+          committed=$(gh api "repos/$GH_REPO/commits/HEAD" --jq .commit.committer.date)
+          age=$((($(date +%s) - $(date -d "$committed" +%s)) / 86400))
+          if ((age >= 45)); then
+            day=${committed%T*}
+            open_issue "The daily scan is about to stop: no commit on main for 45 days" \
+              "GitHub stops scheduled workflows after 60 days without activity in the repository. The last commit on \`main\` is from $day, so the daily scan of the released image can stop on $(date -u -d "$day + 60 days" +%F).
+
+          - Before that date, merge something into \`main\`, such as a waiting update pull request.
+          - After that date, open [the workflow's page]($GITHUB_SERVER_URL/$GH_REPO/actions/workflows/scan.yml) and choose **Enable workflow** if it is offered.
+
+          Close this issue after that."
+          fi

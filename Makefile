@@ -40,8 +40,10 @@ lint-workflows: ## check the GitHub workflows with actionlint and zizmor
 
 # No dependency on build: CI scans published images too. Trivy reads a saved
 # archive, so that it never gets the Docker socket.
+# The daily scan replaces these to get a report and exit 0 on findings.
+SCAN_FLAGS := --exit-code 1
 scan: ## scan the local image for fixable HIGH and CRITICAL vulnerabilities
 	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/image.tar"; rmdir "$$dir"' EXIT; \
 	docker save -o "$$dir/image.tar" "$(IMAGE)"; \
 	docker run --rm -v "$$dir:/scan:ro" $(call gate_image,trivy) image --input /scan/image.tar \
-		--scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+		--scanners vuln --severity HIGH,CRITICAL --ignore-unfixed $(SCAN_FLAGS)
