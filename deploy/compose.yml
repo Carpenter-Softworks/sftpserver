@@ -1,0 +1,21 @@
+services:
+  sftpserver:
+    image: carpenter-softworks/sftpserver:${VERSION:-latest}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: ${CARPENTER_SFTP_TIMEZONE:-UTC}
+      CARPENTER_SFTP_USER: ${CARPENTER_SFTP_USER:-carpenter}
+      CARPENTER_SFTP_PASSWORD: ${CARPENTER_SFTP_PASSWORD:?must be set in .env}
+      CARPENTER_SFTP_UID: ${CARPENTER_SFTP_UID:-1000}
+      CARPENTER_SFTP_GID: ${CARPENTER_SFTP_GID:-1000}
+    ports:
+      - 127.0.0.1:2222:22
+    volumes:
+      - sftp-data:/home/${CARPENTER_SFTP_USER:-carpenter}/data
+      - sftp-host-keys:/etc/ssh/keys
+
+volumes:
+  sftp-data:
+  sftp-host-keys:
