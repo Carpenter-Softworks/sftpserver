@@ -1,4 +1,4 @@
-FROM alpine:3.25.1@sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 LABEL org.opencontainers.image.title="sftpserver" \
       org.opencontainers.image.description="SFTP server for integration tests" \
