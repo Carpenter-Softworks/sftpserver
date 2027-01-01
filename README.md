@@ -143,6 +143,51 @@ data](#stored-data).
 The container is healthy about a second after its start, as soon as sshd
 listens. Wait for that instead of sleeping.
 
+### Several users and keys
+
+Write the users into a file, such as `sftp-users`. This one works as it is. Bob
+sees the files of alice, but can only download them:
+
+```text
+# Password: alice-secret
+user alice
+  password $6$5Sx/tgrq7LFuJuRP$27MTTym4aiRDxxaeoWxdT9KSg0XeWXTCLm87P4ULZBmvlVfqRdMor2eHiWtIcfQzHHgkoeRXZeU8lT3Jt5xDL.
+
+# Password: bob-secret
+user bob
+  password $6$TCBPR25zIPfEm61K$SszpgpQd4.3TfKAAGWSGrEvvluufPumz4C4DCPpApBElfWihgV7izZ.gzxmlpbLRo90s.iQpzN5MUbbH5bXt..
+  home alice
+  readonly
+```
+
+For a login with a key, create one for the tests and add a user with its public
+half:
+
+```bash
+ssh-keygen -q -t ed25519 -N '' -f test-key
+printf '\nuser carol\n  key %s\n' "$(cat test-key.pub)" >> sftp-users
+```
+
+Then mount the file, in place of the password variable:
+
+```bash
+docker run -d --name sftpserver \
+  -p 127.0.0.1:2222:22 \
+  -v "$PWD/sftp-users:/etc/sftpserver/users:ro" \
+  ghcr.io/carpenter-softworks/sftpserver:2
+```
+
+Alice and bob log in with their passwords, and carol with the key:
+
+```bash
+sftp -i test-key -P 2222 carol@localhost
+```
+
+`openssl passwd -6` makes a hash of another password. [The users
+file](#the-users-file) describes all settings. To add users while the server
+runs, use [`sftp-user`](#users) in place of the mounted file, which it cannot
+change.
+
 ### GitHub Actions
 
 A service container is healthy before the first step runs:
@@ -162,6 +207,28 @@ jobs:
       - run: ./run-tests.sh # reaches the server on localhost:2222
 ```
 
+It starts before the checkout, so it cannot mount a [users
+file](#several-users-and-keys) from your repository. Load the file in a step
+after the checkout. [`sftp-user`](#users) can add more users there:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up the SFTP users
+        env:
+          SFTP: ${{ job.services.sftp.id }}
+        run: |
+          docker exec -i "$SFTP" sh -c 'cat > /etc/sftpserver/users' < sftp-users
+          docker exec "$SFTP" sftp-user apply
+          ssh-keygen -q -t ed25519 -N '' -f test-key
+          docker exec "$SFTP" sftp-user add dave --no-password
+          docker exec -i "$SFTP" sftp-user add-key dave < test-key.pub
+      - run: ./run-tests.sh
+```
+
+Keep the password variable: the service needs it to start, because the file is
+not there yet. The file then replaces the user of the variable.
+
 ### Testcontainers
 
 In Java:
@@ -175,6 +242,20 @@ sftp.start();
 var host = sftp.getHost();
 var port = sftp.getMappedPort(22);
 ```
+
+For [several users and keys](#several-users-and-keys), put the users file into
+the test resources, and copy it in place of setting the password:
+
+```java
+var sftp = new GenericContainer<>("ghcr.io/carpenter-softworks/sftpserver:2")
+        .withCopyFileToContainer(
+                MountableFile.forClasspathResource("sftp-users"), "/etc/sftpserver/users")
+        .withExposedPorts(22)
+        .waitingFor(Wait.forHealthcheck());
+```
+
+If the test creates the key itself, build the text of the file there, and pass
+it with `withCopyToContainer(Transferable.of(text), "/etc/sftpserver/users")`.
 
 Every new container has new host keys, so let the client of a test accept any
 key, or mount `/etc/ssh/keys`.
