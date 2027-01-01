@@ -24,7 +24,7 @@ gate_image = $(or $(shell awk -v t='$(1)' '$$1 == "FROM" && $$2 ~ "(^|/)" t ":" 
 LINT_RUN = docker run --rm --network none -v "$(PROJECT_ROOT):/mnt:ro" -w /mnt
 SH_FILES = git ls-files -z --cached --others --exclude-standard -- '*.sh'
 
-lint-repo: lint-shell lint-docker
+lint-repo: lint-shell lint-docker lint-workflows
 
 lint-shell: ## check the shell scripts with shellcheck and shfmt
 	@set -o pipefail; $(SH_FILES) | xargs -0 $(LINT_RUN) $(call gate_image,shellcheck)

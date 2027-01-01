@@ -1,0 +1,26 @@
+# Scans the released image, since new vulnerabilities become known after a
+# release. A red run means that a patch release is due: a new build takes the
+# current Alpine packages.
+name: Scan the released image
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/carpenter-softworks/sftpserver:latest
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker pull "$IMAGE"
+      - run: make scan IMAGE="$IMAGE"
