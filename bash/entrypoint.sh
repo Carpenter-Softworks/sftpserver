@@ -40,17 +40,13 @@ table=$(sftp-user list)
 # only reported, or a user could keep the server from starting, such as with a
 # path that is too long.
 gid=${CARPENTER_SFTP_GID:-1000}
-# All of a home, since a shared folder can be mounted next to data. Once for each:
-# its users have the same user ID.
+# All of a home, since a shared folder can be mounted next to data; the home
+# itself stays root's. Once for each: its users have the same user ID.
 printf '%s\n' "$table" | awk 'NR > 1 && !seen[$3]++ { print $3, $2 }' | while read -r home uid; do
-    # The home itself stays root's. One walk per folder in it, to name the one
-    # that failed.
-    find "/home/$home" -mindepth 1 -maxdepth 1 | while IFS= read -r folder; do
-        # The exit status misses a failure in all but the last batch of files.
-        # The messages are only counted, because they hold names that users chose.
-        failures=$(find "$folder" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>&1 | wc -l)
-        [ "$failures" -eq 0 ] || echo "Some files in $folder could not be given to $uid:$gid" >&2
-    done
+    # The exit status misses a failure in all but the last batch of files. The
+    # messages are only counted, because they hold names that users chose.
+    failures=$(find "/home/$home" -mindepth 1 \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>&1 | wc -l)
+    [ "$failures" -eq 0 ] || echo "Some files in /home/$home could not be given to $uid:$gid" >&2
 done
 
 # Generate missing host keys; mount a volume here to keep them across containers

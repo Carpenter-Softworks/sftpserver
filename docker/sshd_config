@@ -15,7 +15,8 @@ PubkeyAuthentication yes
 AuthorizedKeysFile /run/sftpserver/current/keys/%u
 
 Subsystem sftp internal-sftp
-ForceCommand internal-sftp
+# Reading only, unless the block at the end applies
+ForceCommand internal-sftp -R
 ChrootDirectory %h
 DisableForwarding yes
 
@@ -27,7 +28,8 @@ PerSourcePenalties no
 UseDNS no
 PrintMotd no
 
-# Last, since all that follows belongs to it. The members get this command
-# instead of the one above, and it refuses every change.
-Match Group sftpreadonly
-    ForceCommand internal-sftp -R
+# Last, since all that follows belongs to it. Everyone but the members of
+# sftpreadonly gets this command instead of the one above, and may write. Not the
+# other way around: a login whose groups are not known yet can then only read.
+Match Group sftpusers,!sftpreadonly
+    ForceCommand internal-sftp

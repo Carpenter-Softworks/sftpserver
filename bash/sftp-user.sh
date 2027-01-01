@@ -2,6 +2,7 @@
 # Manages the users in /etc/sftpserver/users and renders the account files from
 # it. Installed as sftp-user; runs under BusyBox sh.
 set -e
+umask 022
 
 users=/etc/sftpserver/users
 run=/run/sftpserver
@@ -18,15 +19,16 @@ export SFTP_TARGET='' SFTP_TEXT=''
 usage() {
     cat >&2 <<'EOF'
 Usage: sftp-user list
-       sftp-user add NAME [--uid N] [--home HOME] [--read-only] [--no-password]
-                                              password on stdin
-       sftp-user set NAME [--home HOME] [--read-only|--read-write] [--no-password]
+       sftp-user add NAME [OPTION...]         password on stdin
+       sftp-user set NAME OPTION...
        sftp-user password NAME                password on stdin
        sftp-user add-key NAME                 public keys on stdin, one per line
        sftp-user list-keys NAME
        sftp-user remove-key NAME FINGERPRINT
        sftp-user disable|enable|remove NAME
        sftp-user apply                        after editing the users file
+Options of add and set: --home HOME, --read-only, --no-password
+Only of add: --uid N. Only of set: --read-write.
 EOF
     exit 2
 }
@@ -52,12 +54,16 @@ function is_name(name) {
     return name ~ /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ && length(name) <= 32
 }
 # The type comes first, so that no option can stand in front of a key
-function key_problem(type, base64) {
+function key_problem(i, type, base64, comment) {
     if (type !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)$/)
         return "key must start with a supported type"
     if (base64 !~ /^[A-Za-z0-9+\/]+=?=?$/ || length(base64) % 4)
         return "key is not valid base64"
-    return ""
+    # Written in this direction: a match stops at a byte that is not UTF-8, so
+    # comment ~ /[[:cntrl:]]/ would let the escape sequences after one through
+    if (comment !~ /^[^[:cntrl:]]*$/)
+        return "the comment of the key holds a control character or is not UTF-8"
+    return seen[i, "key=" base64]++ ? "key is repeated" : ""
 }
 # What follows the first words of a line: the comment of a key
 function after(line, words) {
@@ -90,7 +96,8 @@ FILENAME == ARGV[1] {
     text[++lines] = $0
     sub(/\r$/, "")
     words = split($0, word)
-    if (!words || word[1] ~ /^#/)
+    # Not a regex: it would miss a comment line that is not UTF-8
+    if (!words || index(word[1], "#") == 1)
         next
     name = word[1]
     if (name == "user")
@@ -100,14 +107,11 @@ FILENAME == ARGV[1] {
     else if (!count)
         report(name " before the first user")
     else if (name == "key") {
-        problem = key_problem(word[2], word[3])
-        if (problem == "" && seen[count, "key=" word[3]])
-            problem = "key is repeated"
+        comment = after($0, 3)
+        problem = key_problem(count, word[2], word[3], comment)
         if (problem != "")
             report(problem)
         else {
-            seen[count, "key=" word[3]] = lines
-            comment = after($0, 3)
             key_line[count, ++keys[count]] = lines
             key[count, keys[count]] = word[2] " " word[3] (comment == "" ? "" : " " comment)
         }
@@ -142,25 +146,28 @@ FILENAME == ARGV[1] {
 }
 
 END {
-    # The writers of a home would lock each other out with different IDs
-    for (i = 1; i <= count; i++) {
-        if (!seen[i, "user"])
-            continue
-        home = home_of(i)
-        if (!(home in resident))
-            resident[home] = i
-        else if (uid_of(i) != uid_of(resident[home]))
-            report("users " value[resident[home], "user"] " and " value[i, "user"] \
-                " share the home " home ", but not the user ID", seen[i, "user"])
-    }
+    file = where
     where = ""
     if (uid_problem(ENVIRON["SFTP_UID"]) != "")
         report("CARPENTER_SFTP_UID" uid_problem(ENVIRON["SFTP_UID"]))
     if (ENVIRON["SFTP_GID"] !~ /^[0-9]+$/ || ENVIRON["SFTP_GID"] + 0 > 4294967294)
         report("CARPENTER_SFTP_GID must be a number from 0 to 4294967294")
     # Without this, an unknown mode would print an empty users file
-    if (mode !~ /^(check|state|list|home|homes|passwd|shadow|members|authorized|keys|input|add|set|delete)$/)
+    if (mode !~ /^(check|state|list|homes|passwd|shadow|members|authorized|keys|input|add|set|delete)$/)
         report("unknown mode " mode)
+    # Users of one home need one ID, read-only ones too: the start gives all of it
+    # to that ID, and writers with different ones would lock each other out. Only
+    # without other mistakes, which would show up here a second time.
+    where = file
+    if (!bad)
+        for (i = 1; i <= count; i++) {
+            home = home_of(i)
+            if (!(home in resident))
+                resident[home] = i
+            else if (uid_of(i) != uid_of(resident[home]))
+                report("users " value[resident[home], "user"] " and " value[i, "user"] \
+                    " share the home " home ", but not the user ID", seen[i, "user"])
+        }
     if (bad)
         exit 1
 
@@ -187,22 +194,23 @@ END {
         if (mode == "list")
             printf format, user, uid_of(i), home_of(i), seen[i, "readonly"] ? "read-only" : "read-write",
                 seen[i, "password"] ? "yes" : "no", keys[i] + 0, seen[i, "disabled"] ? "disabled" : "enabled"
-        else if (mode == "homes")
-            print user, home_of(i), uid_of(i)
+        # The home of the target, or without one every home once
+        else if (mode == "homes" && (target == "" || i == k) && !listed[home_of(i)]++)
+            print home_of(i), uid_of(i)
         else if (mode == "passwd")
             print user ":x:" uid_of(i) ":" ENVIRON["SFTP_GID"] "::/home/" home_of(i) ":/sbin/nologin"
+        # "!" locks the account, also for keys, so it is only for a disabled user
         else if (mode == "shadow")
             print user ":" (seen[i, "disabled"] ? "!" : seen[i, "password"] ? value[i, "password"] : "*") ":::::::"
         else if (mode == "members" && (directive == "" || seen[i, directive]))
             printf ",%s", user
+        # No keys of a disabled user: a login that is waiting would still use them
         else if (mode == "authorized" && !seen[i, "disabled"])
             for (n = 1; n <= keys[i]; n++)
                 print user, key[i, n]
     }
     if (mode == "state" && k)
         print seen[k, "disabled"] ? "disabled" : "enabled"
-    if (mode == "home" && k)
-        print home_of(k)
     if (mode == "keys")
         for (n = 1; n <= keys[k]; n++)
             print key_line[k, n], key[k, n]
@@ -212,14 +220,10 @@ END {
         for (n = 1; n <= inputs; n++) {
             line = input[n]
             sub(/\r$/, "", line)
-            if (!split(line, word) || word[1] ~ /^#/)
+            if (!split(line, word) || index(word[1], "#") == 1)
                 continue
             comment = after(line, 2)
-            problem = key_problem(word[1], word[2])
-            if (problem == "" && seen[k, "key=" word[2]]++)
-                problem = "key is repeated"
-            if (problem == "" && comment ~ /[[:cntrl:]]/)
-                problem = "the comment holds a control character"
+            problem = key_problem(k, word[1], word[2], comment)
             if (problem != "")
                 report("line " n " of the input: " problem)
             else
@@ -256,6 +260,7 @@ END {
 
 # parse MODE FILE [WHERE [DIRECTIVES]]: WHERE names the file in messages about
 # its lines; a changed file has none, since its problems come from the arguments.
+# DIRECTIVES are what set drops, names or line numbers, or what members must have.
 # awk exits with 0 even when the disk is full, so nothing it prints may go
 # straight to a file.
 parse() {
@@ -318,20 +323,22 @@ own_folder() {
     { [ ! -L "$1" ] && mkdir -p "$1" && chown "$2" "$1" && chmod 755 "$1"; } || die "cannot prepare $1"
 }
 
-# prepare_home NAME UID, for a name that the parser has accepted: sshd requires
-# that the chroot belongs to root, so users write to data/ only. Nothing inside
-# data/ is touched, because its user may be logged in: see the entrypoint.
-prepare_home() {
-    own_folder /home 0:0
-    own_folder "/home/$1" 0:0
-    own_folder "/home/$1/data" "$2:$SFTP_GID"
-}
-
-# prepare_homes FILE [NAME [WHERE]]: the homes of all users of FILE, or of NAME
+# prepare_homes FILE [WHERE]: the homes that the mode homes names. sshd requires
+# that a home, the chroot, belongs to root, so users write below it: in data/ and
+# in what is mounted next to it. Nothing inside those is touched, because their
+# users may be logged in: see the entrypoint.
 prepare_homes() {
-    homes=$(parse homes "$1" "${3-}")
-    while read -r name home user_uid; do
-        [ -z "$name" ] || [ "$name" != "${2:-$name}" ] || prepare_home "$home" "$user_uid"
+    homes=$(parse homes "$1" "${2-}")
+    [ -z "$homes" ] || own_folder /home 0:0
+    while read -r home uid; do
+        [ -n "$home" ] || continue
+        own_folder "/home/$home" 0:0
+        own_folder "/home/$home/data" "$uid:$SFTP_GID"
+        # A new volume next to data is root's, and a user added at runtime could
+        # not write to it. Only what is root's, so that a folder in use keeps its
+        # owner; only directly in the home, where no user can swap an entry. A
+        # read-only mount fails, which the start reports.
+        find "/home/$home" -mindepth 1 -maxdepth 1 -user 0 -exec chown -h "$uid:$SFTP_GID" {} + 2>/dev/null || true
     done <<EOF
 $homes
 EOF
@@ -347,6 +354,9 @@ add_members() {
 # render FILE: builds a complete set of account files in a new directory, and a
 # link to it
 render() {
+    # sshd counts the primary group of a user as well
+    [ "$(sed -n 's/^sftpreadonly:[^:]*:\([0-9]*\):.*/\1/p' "$pristine/group")" -ne "$SFTP_GID" ] ||
+        die "CARPENTER_SFTP_GID is the group ID of sftpreadonly, whose members can only read"
     generation=$(mktemp -d "$run/new.XXXXXX")
     chmod 755 "$generation"
     cp -p "$pristine/passwd" "$pristine/shadow" "$pristine/group" "$generation/"
@@ -359,12 +369,11 @@ render() {
     members=$(parse members "$1" '' readonly)
     add_members sftpreadonly "$members"
     # sshd reads these as the user who logs in
-    mkdir -m 755 "$generation/keys"
+    mkdir "$generation/keys"
     text=$(parse authorized "$1")
     while read -r name line; do
         [ -n "$name" ] || continue
         append "$generation/keys/$name" "$line"
-        chmod 644 "$generation/keys/$name"
     done <<EOF
 $text
 EOF
@@ -386,8 +395,9 @@ activate() {
 }
 
 # change [MODE [DIRECTIVES]]: saves the file that MODE prints and applies it;
-# without a MODE applies the file as it is. Call it as a plain command: in a
-# condition or a && list, set -e would not stop it at a failure.
+# without a MODE applies the file as it is. With prepare set, it also prepares the
+# home of $SFTP_TARGET. Call it as a plain command: in a condition or a && list,
+# set -e would not stop it at a failure.
 change() {
     candidate=$users
     if [ $# -gt 0 ]; then
@@ -398,7 +408,7 @@ change() {
             die "cannot write $candidate: /etc/sftpserver is full, mounted read-only or not owned by root"
         parse check "$candidate"
     fi
-    [ -z "$prepare" ] || prepare_homes "$candidate" "$prepare"
+    [ -z "$prepare" ] || prepare_homes "$candidate"
     render "$candidate"
     # A signal must not separate what is saved from what is active
     trap '' INT TERM HUP
@@ -456,7 +466,8 @@ require_user() {
     [ -n "$state" ] || die "there is no user $SFTP_TARGET"
 }
 
-# fingerprint TYPE BASE64: prints SHA256:..., or fails for what is no key
+# fingerprint TYPE BASE64: prints SHA256:..., or fails for what is no key. One
+# key at a time: among several, ssh-keygen skips a broken one and exits with 0.
 fingerprint() {
     answer=$(printf '%s %s\n' "$1" "$2" | ssh-keygen -lf - 2>/dev/null) || return 1
     answer=${answer#* }
@@ -485,16 +496,19 @@ add_line() {
 }
 
 # Sets SFTP_TEXT to the lines for the keys in $1, which the user does not have
-# yet. One refused line refuses all of them, and no message repeats a line.
+# yet, and added to what list-keys will print for them. One refused line refuses
+# all of them, and no message repeats a line.
 read_keys() {
     SFTP_TEXT=$1
     accepted=$(parse input "$users")
     SFTP_TEXT=
+    added=
     refused=
     while read -r number type base64 comment; do
         [ -n "$number" ] || continue
-        if fingerprint "$type" "$base64" >/dev/null; then
+        if sha=$(fingerprint "$type" "$base64"); then
             add_line "  key $type $base64${comment:+ $comment}"
+            added="$added$sha $type${comment:+ $comment}$newline"
         else
             echo "sftp-user: line $number of the input: not a key that ssh-keygen reads" >&2
             refused=yes
@@ -503,37 +517,36 @@ read_keys() {
 $accepted
 EOF
     [ -z "$refused" ] || exit 1
-    [ -n "$SFTP_TEXT" ] || die "there is no key in the input"
+    [ -n "$SFTP_TEXT" ] || die "there is no key in the input; pass it on stdin, with docker exec -i"
 }
 
-# Sets what the options of add and set say, from the arguments after NAME
+# dropped DIRECTIVE: whether drop names it
+dropped() {
+    case "$drop " in *" $1 "*) ;; *) return 1 ;; esac
+}
+
+# The options of add and set, which follow NAME: adds their lines to SFTP_TEXT,
+# and to drop the directives that they stand for. One that is there already is a
+# wrong call, which covers repeated and contradicting options.
 read_options() {
     while [ $# -gt 0 ]; do
-        case $1 in
-        --uid | --home)
+        new=
+        case $verb$1 in
+        add--uid | add--home | set--home)
             # No value starts like an option, so one here means it is missing
             case ${2-} in '' | --*) usage ;; esac
-            if [ "$1" = --home ]; then
-                [ -z "$new_home" ] || usage
-                new_home=$2
-            else
-                [ "$verb" = add ] || usage
-                [ -z "$new_uid" ] || usage
-                new_uid=$2
-            fi
+            directive=${1#--}
+            new="  $directive $2"
             shift
             ;;
-        --read-only | --read-write)
-            [ -z "$access" ] || usage
-            [ "$verb" = set ] || [ "$1" = --read-only ] || usage
-            access=$1
-            ;;
-        --no-password)
-            [ -z "$no_password" ] || usage
-            no_password=yes
-            ;;
+        add--read-only | set--read-only) directive='readonly' new='  readonly' ;;
+        set--read-write) directive='readonly' ;;
+        add--no-password | set--no-password) directive=password ;;
         *) usage ;;
         esac
+        ! dropped "$directive" || usage
+        drop="$drop $directive"
+        [ -z "$new" ] || add_line "$new"
         shift
     done
 }
@@ -561,19 +574,9 @@ remove-key) [ $# -eq 3 ] || usage ;;
 esac
 SFTP_TARGET=${2-}
 
-new_uid=
-new_home=
-access=
-no_password=
-hash=
-# The user whose home change prepares
+drop=
+# Set if the home of the target has to be prepared
 prepare=
-case $verb in
-add | set)
-    shift 2
-    read_options "$@"
-    ;;
-esac
 
 case $verb in
 list)
@@ -582,15 +585,18 @@ list)
 apply)
     lock
     [ -f "$users" ] || die "there is no file $users"
-    prepare_homes "$users" '' "$users"
+    prepare_homes "$users" "$users"
     change
     ;;
 add)
-    [ -n "$no_password" ] || hash_password
-    SFTP_TEXT="user $SFTP_TARGET${new_uid:+$newline  uid $new_uid}${new_home:+$newline  home $new_home}"
-    [ -z "$access" ] || add_line '  readonly'
-    [ -z "$hash" ] || add_line "  password $hash"
-    prepare=$SFTP_TARGET
+    SFTP_TEXT="user $SFTP_TARGET"
+    shift 2
+    read_options "$@"
+    if ! dropped password; then
+        hash_password
+        add_line "  password $hash"
+    fi
+    prepare=yes
     lock
     # Assigned first: inside [ ] a failing parser would read as "no such user"
     state=$(parse state "$users" "$users")
@@ -598,19 +604,10 @@ add)
     change add
     ;;
 set)
-    [ -z "$no_password" ] || refuse_variables_user
-    # The directives that the new lines replace, and those that go
-    drop=
-    if [ -n "$new_home" ]; then
-        drop=home
-        add_line "  home $new_home"
-        prepare=$SFTP_TARGET
-    fi
-    if [ -n "$access" ]; then
-        drop="$drop readonly"
-        [ "$access" = --read-write ] || add_line '  readonly'
-    fi
-    [ -z "$no_password" ] || drop="$drop password"
+    shift 2
+    read_options "$@"
+    ! dropped password || refuse_variables_user
+    ! dropped home || prepare=yes
     lock
     require_user
     change set "$drop"
@@ -624,12 +621,17 @@ password)
     change set password
     ;;
 add-key)
-    # Read before the lock, which must not wait for a terminal
-    input=$(cat)
+    # Read before the lock, which must not wait for a terminal. SFTP_TEXT is one
+    # environment variable, which Linux limits to 128 KiB; above that, good keys
+    # were reported as bad. The dot keeps trailing newlines, as for a password.
+    input=$(head -c 65537 && echo .)
+    input=${input%.}
+    [ "$(printf '%s' "$input" | wc -c)" -le 65536 ] || die "the input is longer than 64 KiB"
     lock
     require_user
     read_keys "$input"
     change set
+    printf '%s' "$added"
     ;;
 list-keys)
     require_user
@@ -663,7 +665,8 @@ remove)
     refuse_variables_user
     lock
     require_user
-    home=$(parse home "$users" "$users")
+    home=$(parse homes "$users" "$users")
+    home=${home%% *}
     # Disabled first: no new session starts, su still finds the user, and a
     # failure leaves a user that is still listed
     disable_user

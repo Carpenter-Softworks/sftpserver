@@ -17,9 +17,9 @@ requires that directory to belong to root.
 
 Decision: each login is locked into a home, several logins may use the same
 home, and any of them can be read-only. Logins share one UID by default, so that
-they can overwrite each other's files, and the logins of one home must share it.
-A single folder is shared between two homes by mounting one Docker volume into
-both.
+they can overwrite each other's files. The logins of one home must have the same
+UID. A single folder is shared between two homes by mounting one Docker volume
+into both, next to `data`. So every start gives everything in a home to its UID.
 
 Rejected:
 
@@ -28,11 +28,14 @@ Rejected:
   overwrite each other's uploads, which arrive with mode `0644`.
 - **Different UIDs in one home, with the files given to the first of them.** The
   others could then no longer change the files that they uploaded.
+- **Shared folders below `data`.** A user can put a link there beforehand, and
+  Docker mounts the volume where it leads.
 - **Bind mounts made inside the container.** They need the capability
   `SYS_ADMIN`, which is far more than an SFTP server should have.
 
 Consequences: the paths of 1.0.0 stay as they are. Files do not show which login
-uploaded them, since the logins of one home share a UID.
+uploaded them, since the logins of one home share a UID. Users who write to a
+shared folder need the same UID too, but nothing can check that.
 
 ## ADR-2: The web GUI is a second image, on Quarkus and Qute
 
@@ -82,8 +85,10 @@ or to remove that user. Without the variable, the file alone counts.
 and not part of the file, where a user may have an ID of their own.
 
 The file has one setting per line below each user, and the command keeps the
-comments in it. `passwd`, `shadow` and `group` are generated from it as a whole
-and switched at once, so no login sees a file that is half written.
+comments in it. The account files and the authorized keys are generated from it
+as a whole and switched at once, so no login sees a file that is half written.
+Only disabling or removing a user ends their sessions. Every other change
+applies at the next login.
 
 Rejected:
 
@@ -95,6 +100,10 @@ Rejected:
   would then no longer reach the users that exist already.
 - **One line per user, like `passwd`.** Several keys of a user do not fit on it.
 - **YAML or JSON.** It needs a parser in the image.
+- **Options in front of a key, such as `from=`.** They are a second way to
+  restrict a user, and nobody asked for them.
+- **A variable for the key of the first user.** A mounted users file does the
+  same.
 - **`adduser` at runtime.** It refuses a user ID that is in use, and it changes
   the account files one after the other.
 

@@ -9,7 +9,8 @@ LABEL org.opencontainers.image.title="sftpserver" \
 # The account files move aside: sftp-user renders them with the SFTP users into
 # a directory of /run/sftpserver and switches the link "current" to it. Until
 # then it leads to the untouched files.
-# The members of sftpreadonly can only read: sshd_config forces that on them.
+# The members of sftpreadonly can only read: sshd_config lets only the others of
+# sftpusers write.
 # The upgrade brings fixes that are newer than the base image. Versions are not
 # pinned: Alpine removes old ones, so a pin would break later builds.
 # hadolint ignore=DL3018

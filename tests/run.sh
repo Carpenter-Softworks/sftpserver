@@ -8,14 +8,12 @@ IMAGE=${IMAGE:-ghcr.io/carpenter-softworks/sftpserver:dev}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RUN_ID=sftptest-$$-$RANDOM
 LABEL=sftpserver.test=$RUN_ID
-SSH_OPTS=(-F /dev/null -o StrictHostKeyChecking=yes
-    -o PubkeyAuthentication=no -o PreferredAuthentications=password
-    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20)
+# What every client gets
+COMMON_OPTS=(-F /dev/null -o StrictHostKeyChecking=yes -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20)
+SSH_OPTS=("${COMMON_OPTS[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password)
 # For key logins: no password, and no key of the caller's agent or home. The
 # key comes with -i.
-KEY_OPTS=(-F /dev/null -o StrictHostKeyChecking=yes
-    -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none
-    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20)
+KEY_OPTS=("${COMMON_OPTS[@]}" -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none)
 # A case runs in its own subshell, so it may change these for itself
 LOGIN=carpenter
 PASSWORD=test-secret
@@ -29,8 +27,8 @@ declare -A SESSION_PIDS=() SESSION_FDS=()
 # Timing and load sensitive cases run alone, after the parallel batch
 SERIAL=(parallel_logins healthy_fast)
 CASES=(login_ok login_wrong login_special no_shell no_forward_local
-    no_forward_tcp no_forward_unix files_roundtrip image_group root_readonly
-    ownership ownership_running long_path defaults_only password_required refused_users uid_in_use restart
+    no_forward_tcp no_forward_unix files_roundtrip image_group readonly_gid root_readonly
+    ownership ownership_running long_path home_names defaults_only password_required refused_users uid_in_use restart
     host_keys quiet_log log_no_config log_no_password compose_data
     compose_hardening user_add user_add_refused user_password user_disable
     user_remove user_parallel user_secrets users_kept users_env_password
@@ -208,14 +206,27 @@ SHA256='$5$saltsalt$.3zqvvw/yHPCK6w42NkV07DOSCtr.aG.y6TMop3QBJ2'
 # shellcheck disable=SC2016
 BCRYPT='$2b$05$CCCCCCCCCCCCCCCCCCCCC.xg/cjxCD0dZ6zem4MrQbDppOdCEeNli'
 
+# A public key of a security key, made up of random bytes
+SK='sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBltAtZXhy+vy771LbmZIMBCNBzRFfcoS9nP3Owprc3/AAAABHNzaDo= made up'
+
+# users_volume VOLUME: a new volume with the users file from stdin
+users_volume() {
+    docker volume create --label "$LABEL" "$1" >/dev/null
+    docker run --rm -i --name "$1-prepare" --label "$LABEL" -v "$1:/v" \
+        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users'
+}
+
 # sftp_user STATUS CONTAINER ARG..., stdin is passed on: runs sftp-user, which
 # must exit with STATUS. Sets OUTPUT and ERRORS to what it printed. Call it with
 # a redirection and not in a pipeline, which would lose the two.
 sftp_user() {
-    local want=$1 c=$2 rc=0 errors
+    local want=$1 c=$2 rc=0 errors interactive=(-i)
     shift 2
+    # Now and then docker exec -i does not pass on the end of an empty stdin, and
+    # the command waits for ever. Without -i, its stdin is empty anyway.
+    [[ ! /dev/stdin -ef /dev/null ]] || interactive=()
     errors=$(mktemp "$TMP/errors.XXXXXX")
-    OUTPUT=$(timeout --foreground 30 docker exec -i "$c" sftp-user "$@" 2>"$errors") || rc=$?
+    OUTPUT=$(timeout --foreground 30 docker exec "${interactive[@]}" "$c" sftp-user "$@" 2>"$errors") || rc=$?
     ERRORS=$(<"$errors")
     printf 'sftp-user %s: exit %s\n%s\n%s\n' "${*@Q}" "$rc" "$OUTPUT" "$ERRORS"
     ((rc == want)) || fail "sftp-user $* exited with $rc, not $want"
@@ -341,7 +352,7 @@ close_sessions() {
     done
 }
 
-# hold_session CONTAINER NAME SESSION: opens an SFTP session of NAME, whose
+# hold_session CONTAINER NAME SESSION [HOME]: opens an SFTP session of NAME, whose
 # password is NAME-secret, and proves that it answers. Its commands come from a
 # FIFO that the case keeps open, so the client stays until the server ends it.
 hold_session() {
@@ -352,10 +363,10 @@ hold_session() {
     SESSION_PIDS[$3]=$!
     SESSION_FDS[$3]=$fd
     trap close_sessions EXIT
-    probe_session "$1" "$2" "$3"
+    probe_session "$1" "${4-$2}" "$3"
 }
 
-# probe_session CONTAINER NAME SESSION: a folder made through it appears
+# probe_session CONTAINER HOME SESSION: a folder made through it appears
 probe_session() {
     local dir=$3-$RANDOM$RANDOM
     echo "mkdir data/$dir" >&"${SESSION_FDS[$3]}"
@@ -464,6 +475,23 @@ case_files_roundtrip() {
     [[ $owner == 4242:4343 ]] || fail "the upload belongs to $owner, not 4242:4343"
 }
 
+# sshd counts the primary group too, so with this GID everybody could only read
+case_readonly_gid() {
+    local c=$RUN_ID-readonly_gid gid name bad=0
+    gid=$(docker run --rm --name "$c-group" --label "$LABEL" --entrypoint sh "$IMAGE" \
+        -c 'grep "^sftpreadonly:" /etc/group | cut -d : -f 3')
+    [[ -n $gid ]] || fail "the image has no group sftpreadonly"
+    run_server readonly_gid-number -e CARPENTER_SFTP_GID="$gid"
+    run_server readonly_gid-zero -e CARPENTER_SFTP_GID="0$gid"
+    users_volume "$c" <<<'user zoe'
+    run_bare readonly_gid-file -e CARPENTER_SFTP_GID="$gid" -v "$c:/etc/sftpserver"
+    for name in number zero file; do
+        refused "readonly_gid-$name" \
+            'CARPENTER_SFTP_GID is the group ID of sftpreadonly, whose members can only read' || bad=1
+    done
+    ((bad == 0)) || fail "see above"
+}
+
 # GID 100 is the group "users" of the image
 case_image_group() {
     local c=$RUN_ID-image_group owner
@@ -474,14 +502,10 @@ case_image_group() {
 }
 
 case_root_readonly() {
-    local c=$RUN_ID-root_readonly command out rc
+    local c=$RUN_ID-root_readonly command
     server root_readonly
     for command in "put $TMP/askpass /probe" "mkdir /probe"; do
-        rc=0
-        out=$(echo "$command" | sftp_to "$c" 2>&1) || rc=$?
-        echo "$out"
-        ((rc != 0)) || fail "allowed: $command"
-        grep -q '/probe.*Permission denied' <<<"$out" || fail "failed for another reason: $command"
+        sftp_refused "$c" '/probe.*Permission denied' "$command"
     done
 }
 
@@ -510,8 +534,8 @@ case_ownership() {
     [[ -z $wrong ]] || fail "not owned by 4242:4343:"$'\n'"$wrong"
 }
 
-# The start gives everything in data/ to its user, and nothing else may: while
-# somebody is logged in, root could be led out of data/ through a swapped folder
+# The start gives everything in a home to its user, and nothing else may: while
+# somebody is logged in, root could be led elsewhere through a swapped folder
 case_ownership_running() {
     local c=$RUN_ID-ownership_running owner
     server ownership_running
@@ -546,13 +570,28 @@ case_long_path() {
     docker restart "$c" >/dev/null
     wait_ready "$c"
     logs=$(docker logs "$c" 2>&1)
-    grep -q '/home/bob/data could not be given to 1000:1000' <<<"$logs" ||
+    grep -q 'Some files in /home/bob could not be given to 1000:1000' <<<"$logs" ||
         fail "the path is not too long, or the log does not say so"
     for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/zoe/data/file)"; do
         [[ $owner == 1000:1000 ]] || fail "a file belongs to $owner, not 1000:1000"
     done
     logs_in "$c" bob bob-secret
     logs_in "$c" carpenter "$PASSWORD"
+}
+
+# A volume can bring folders with any name into a home. A line break in one must
+# not lead the start to another path.
+case_home_names() {
+    local c=$RUN_ID-home_names one=$'x\netc' two=$'x\n-print' owners
+    docker volume create --label "$LABEL" "$c" >/dev/null
+    # shellcheck disable=SC2016 # the container's shell expands these
+    docker run --rm --name "$c-prepare" --label "$LABEL" -v "$c:/v" --entrypoint sh "$IMAGE" \
+        -c 'cd /v && mkdir "$1" "$2" && chown 555:555 "$1" "$2"' sh "$one" "$two"
+    server home_names "${HARDENED[@]}" -v "$c:/home/$LOGIN"
+    owners=$(docker exec "$c" stat -c %u:%g /etc/ssh/sshd_config /etc/sftpserver/users /entrypoint.sh)
+    [[ $owners == $'0:0\n0:0\n0:0' ]] || fail "files of the system were given away:"$'\n'"$owners"
+    owners=$(docker exec "$c" stat -c %u:%g "/home/$LOGIN/$one" "/home/$LOGIN/$two")
+    [[ $owners == $'1000:1000\n1000:1000' ]] || fail "the folders do not belong to the user:"$'\n'"$owners"
 }
 
 # --- user management --------------------------------------------------------
@@ -581,8 +620,8 @@ case_user_add() {
     listed bob uid=4242
     listed dave uid=2000
     # Without a users file there is the header only
-    OUTPUT=$(timeout --foreground 30 docker run --rm --name "$c-bare" --label "$LABEL" \
-        --entrypoint sftp-user "$IMAGE" list)
+    OUTPUT=$(timeout --foreground 60 docker run --rm --name "$c-bare" --label "$LABEL" \
+        --entrypoint sftp-user "$IMAGE" list) || fail "list fails or hangs without a users file"
     [[ $OUTPUT =~ $HEADER$ ]] || fail "not the header only: $OUTPUT"
 }
 
@@ -603,8 +642,9 @@ case_user_add_refused() {
     done
 
     # Empty, then missing
-    for input in $'\n' ''; do
-        sftp_user 1 "$c" add bob < <(printf %s "$input")
+    echo >"$TMP/$c.empty"
+    for input in "$TMP/$c.empty" /dev/null; do
+        sftp_user 1 "$c" add bob <"$input"
         [[ $ERRORS == *"docker exec -i"* ]] || fail "the error does not name 'docker exec -i'"
     done
     max=$(repeat p 256)
@@ -838,13 +878,12 @@ case_users_env_password() {
 # unchanged CONTAINER USERS LIST: add is refused, and nothing is different.
 # Leaves the error of add in ERRORS.
 unchanged() {
-    local refusal file
+    local refusal
     sftp_user 1 "$1" add eve <<<eve-secret
     refusal=$ERRORS
     sftp_user 0 "$1" list
     [[ $OUTPUT == "$3" ]] || fail "list changed from:"$'\n'"$3"
-    file=$(docker exec "$1" cat /etc/sftpserver/users)
-    [[ $file == "$2" ]] || fail "the users file changed"
+    expect_users "$1" "$2"
     docker exec "$1" test ! -e /etc/sftpserver/users.new || fail "users.new is left"
     logs_in "$1" carpenter "$PASSWORD"
     logs_in "$1" bob bob-secret
@@ -937,10 +976,12 @@ EOF
     logs_in "$c" zoe zoe-secret
 }
 
-# expect_users CONTAINER TEXT: the users file is exactly that, with HASH in
-# place of every new hash
+# expect_users CONTAINER TEXT: the users file is exactly that. In TEXT, HASH may
+# stand in place of every new hash.
 expect_users() {
     local file
+    file=$(docker exec "$1" cat /etc/sftpserver/users)
+    [[ $file != "$2" ]] || return 0
     file=$(docker exec "$1" sed 's/\$6\$.*/HASH/' /etc/sftpserver/users)
     diff <(echo "$2") <(echo "$file") || fail "the users file is not as expected"
 }
@@ -952,6 +993,10 @@ case_users_format() {
 user bob
   # changed every month
   password HASH
+  home old
+  # only for a while
+  readonly
+  # the ID of the files
   uid 2000'
     eve="
 # About eve
@@ -959,10 +1004,7 @@ user eve$cr
   password $SHA256$cr
   disabled$cr
 # The end"
-    docker volume create --label "$LABEL" "$volume" >/dev/null
-    docker run --rm -i --name "$c-prepare" --label "$LABEL" -v "$volume:/v" \
-        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' \
-        <<<"${bob/HASH/"$BCRYPT"}"$'\n'"$eve"
+    users_volume "$volume" <<<"${bob/HASH/"$BCRYPT"}"$'\n'"$eve"
     run_bare users_format -v "$volume:/etc/sftpserver"
     wait_ready "$c"
     logs_in "$c" bob zoe-secret
@@ -974,6 +1016,13 @@ user eve$cr
     expect_users "$c" "$bob"$'\n  disabled\n'"$eve"
     sftp_user 0 "$c" enable bob
     expect_users "$c" "$bob"$'\n'"$eve"
+    # New directives take the place of the first one that they replace or drop
+    sftp_user 0 "$c" set bob --home x --read-only
+    bob=${bob/$'home old\n  # only for a while\n  readonly'/$'home x\n  readonly\n  # only for a while'}
+    expect_users "$c" "$bob"$'\n'"$eve"
+    sftp_user 0 "$c" set bob --read-write --home y
+    bob=${bob/$'home x\n  readonly'/home y}
+    expect_users "$c" "$bob"$'\n'"$eve"
     sftp_user 0 "$c" enable eve
     expect_users "$c" "$bob"$'\n'"${eve/  disabled$cr$'\n'/}"
     logs_in "$c" eve zoe-secret
@@ -981,13 +1030,33 @@ user eve$cr
     expect_users "$c" "${eve/  disabled$cr$'\n'/}"
 }
 
-# The server must report the lines of this file that are marked with " <", which
-# the test removes, and no others. A message after the mark is the one it must
-# give for that line.
+# users_refused NAME, a users file on stdin: the server reports the lines that
+# are marked with " <", once each, and no others. The test removes the marks. A
+# message after one is what the server must say about that line.
+users_refused() {
+    local c=$RUN_ID-$1 file want got logs message
+    file=$(cat)
+    users_volume "$c" <<<"$(awk -F ' <' '{ print $1 }' <<<"$file")"
+    run_bare "$1" -v "$c:/etc/sftpserver"
+    refused "$1" '^/etc/sftpserver/users:[0-9]+: .' || fail "see above"
+    logs=$(docker logs "$c" 2>&1)
+    echo "$logs"
+    want=$(grep -n ' <' <<<"$file" | cut -d : -f 1)
+    got=$(sed -nE 's|^/etc/sftpserver/users:([0-9]+): .*|\1|p' <<<"$logs" | sort -n)
+    [[ $got == "$want" ]] ||
+        fail "reported lines ${got//$'\n'/ }, but the bad ones are ${want//$'\n'/ }"
+    while read -r message; do
+        grep -qxF "/etc/sftpserver/users:$message" <<<"$logs" || fail "the log has no '$message'"
+    done < <(awk -F ' <' '$2 != "" { print NR ": " $2 }' <<<"$file")
+    [[ $logs != *PlantedSecret* ]] || fail "the log repeats a secret"
+}
+
 case_users_invalid() {
-    local c=$RUN_ID-users_invalid volume=$RUN_ID-users_invalid secret=PlantedSecret
-    local sha256 sha512 bcrypt long file want got logs message type i=0 good=""
-    local blob=AAAAC3NzaC1lZDI1NTE5
+    local secret=PlantedSecret sha256 sha512 bcrypt long type i=0 good=""
+    local blob=AAAAC3NzaC1lZDI1NTE5 latin=$'\xff' escape=$'\e[31m' bell=$'\a' tab=$'\t'
+    local comment='the comment of the key holds a control character or is not UTF-8'
+    # Some lines are not UTF-8, and the tools here must take them byte by byte
+    local -x LC_ALL=C
     sha256=\$5\$rounds=5000\$saltsalt\$$(repeat a 43)
     sha512=\$6\$saltsalt\$$(repeat b 86)
     bcrypt=\$2b\$10\$$(repeat c 53)
@@ -998,8 +1067,10 @@ case_users_invalid() {
         i=$((i + 1))
         good+="  key $type AAA$i a comment"$'\n'
     done
-    file="# password $secret
+    users_refused users_invalid <<EOF
+# password $secret
   password $sha512 <
+#$latin a comment in another encoding
 
 user good
 $(printf '\t')password $sha512
@@ -1037,10 +1108,13 @@ user eighth
 user ninth extra <
 user keys
 $good  key ssh-ed25519 $blob
-  key ssh-ed25519 AA==
+  key ssh-ed25519 AA== Müller
   key ssh-ed25519 AAA=
+  key ssh-ed25519 AAAB $latin$escape $secret <$comment
+  key ssh-ed25519 AAAC $bell $secret <$comment
+  key ssh-ed25519 AAAD a${tab}b $secret <$comment
   key ssh-ed25519 $blob $secret <key is repeated
-  key command=\"$secret\" ssh-ed25519 $blob <key must start with a supported type
+  key command="$secret" ssh-ed25519 $blob <key must start with a supported type
   key cert-authority ssh-ed25519 $blob <key must start with a supported type
   key ssh-dss $blob $secret <key must start with a supported type
   key $secret <key must start with a supported type
@@ -1064,53 +1138,43 @@ user last
   home two words <
 user twice
   home one
-  home two <"
-    want=$(grep -n ' <' <<<"$file" | cut -d : -f 1)
-    docker volume create --label "$LABEL" "$volume" >/dev/null
-    docker run --rm -i --name "$c-prepare" --label "$LABEL" -v "$volume:/v" \
-        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' <<<"$(awk -F ' <' '{ print $1 }' <<<"$file")"
-
-    run_bare users_invalid -v "$volume:/etc/sftpserver"
-    refused users_invalid '^/etc/sftpserver/users:[0-9]+: .' || fail "see above"
-    logs=$(docker logs "$c" 2>&1)
-    echo "$logs"
-    got=$(sed -nE 's|^/etc/sftpserver/users:([0-9]+): .*|\1|p' <<<"$logs" | sort -nu)
-    [[ $got == "$want" ]] ||
-        fail "reported lines ${got//$'\n'/ }, but the bad ones are ${want//$'\n'/ }"
-    while read -r message; do
-        grep -qxF "/etc/sftpserver/users:$message" <<<"$logs" || fail "the log has no '$message'"
-    done < <(awk -F ' <' '$2 != "" { print NR ": " $2 }' <<<"$file")
-    [[ $logs != *"$secret"* ]] || fail "the log repeats a secret"
+  home two <
+EOF
 
     # Users of one home with different IDs, which only the whole file shows. The
     # directives come in any order, and a home can be that of the name.
-    volume=$volume-homes
-    docker volume create --label "$LABEL" "$volume" >/dev/null
-    docker run --rm -i --name "$c-prepare-homes" --label "$LABEL" -v "$volume:/v" \
-        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' <<EOF
+    users_refused users_invalid-homes <<EOF
 user one
   home two
-user two
+user two <users one and two share the home two, but not the user ID
   uid 2000
 user three
   home pool
 user four
   uid 1000
   home pool
-user five
+user five <users three and five share the home pool, but not the user ID
   home pool
   uid 2000
 EOF
-    run_bare users_invalid-homes -v "$volume:/etc/sftpserver"
-    refused users_invalid-homes '^/etc/sftpserver/users:[0-9]+: .' || fail "see above"
-    logs=$(docker logs "$c-homes" 2>&1)
-    echo "$logs"
-    got=$(sed -nE 's|^/etc/sftpserver/users:([0-9]+): .*|\1|p' <<<"$logs" | sort -nu)
-    [[ $got == $'3\n10' ]] || fail "reported lines ${got//$'\n'/ }, but the bad ones are 3 10"
-    grep -qx '/etc/sftpserver/users:3: users one and two share the home two, but not the user ID' \
-        <<<"$logs" || fail "the log does not say that one and two share a home"
-    grep -Eqx '/etc/sftpserver/users:10: users (three|four) and five share the home pool, but not the user ID' \
-        <<<"$logs" || fail "the log does not say that five shares a home"
+
+    # With another mistake, no home is compared: that would name lines without
+    # one, and repeat what was refused
+    users_refused users_invalid-first <<EOF
+user one
+  home pool
+user two
+  home pool
+  uid 0 <uid must be a number from 1 to 4294967294
+user one <user one is repeated
+  home pool
+  uid 2000
+user three
+  home /$secret <invalid home name
+user four
+  home /$secret <invalid home name
+  uid 2000
+EOF
 }
 
 # An image built on this one may put a user of its own into the group
@@ -1134,9 +1198,13 @@ case_key_login() {
     make_key "$eve" eve -t rsa
     server key_login
     add_user "$c" bob
-    # The password on stdin must not be read
-    sftp_user 0 "$c" add eve --no-password <<<eve-secret
+    # There is no password on stdin, and none is asked for
+    sftp_user 0 "$c" add eve --no-password </dev/null
+    first=$(key_fingerprint "$one")
+    second=$(key_fingerprint "$two")
     sftp_user 0 "$c" add-key bob < <(cat "$one.pub" "$two.pub")
+    [[ $OUTPUT == "$first ssh-ed25519 bob's laptop"$'\n'"$second ecdsa-sha2-nistp256 second" ]] ||
+        fail "add-key does not print what it added"
     sftp_user 0 "$c" add-key eve <"$eve.pub"
     key_logs_in "$c" bob "$one"
     key_logs_in "$c" bob "$two"
@@ -1147,8 +1215,6 @@ case_key_login() {
     logs_in "$c" bob bob-secret
     denied "$c" eve eve-secret
 
-    first=$(key_fingerprint "$one")
-    second=$(key_fingerprint "$two")
     sftp_user 0 "$c" list-keys bob
     [[ $OUTPUT == "$first ssh-ed25519 bob's laptop"$'\n'"$second ecdsa-sha2-nistp256 second" ]] ||
         fail "list-keys does not print the two keys"
@@ -1167,6 +1233,15 @@ case_key_login() {
     key_denied "$c" eve "$eve"
     sftp_user 0 "$c" list-keys eve
     [[ -z $OUTPUT ]] || fail "list-keys prints something for a user without keys"
+
+    echo "$SK" >"$TMP/$c.sk.pub"
+    first=$(key_fingerprint "$TMP/$c.sk")
+    sftp_user 0 "$c" add-key eve <"$TMP/$c.sk.pub"
+    sftp_user 0 "$c" list-keys eve
+    [[ $OUTPUT == "$first sk-ssh-ed25519@openssh.com made up" ]] || fail "list-keys does not print the sk key"
+    sftp_user 0 "$c" remove-key eve "$first"
+    sftp_user 0 "$c" list-keys eve
+    [[ -z $OUTPUT ]] || fail "the sk key is still there"
 }
 
 # A users file with a key is all a server needs
@@ -1255,21 +1330,23 @@ case_key_disabled() {
     docker exec "$c" test ! -e /home/bob/data/by-hand || fail "the waiting login ran a command"
 }
 
-# add_key_refused CONTAINER USERS LINE INPUT: add-key for bob refuses INPUT for
-# its line LINE, and the users file is still USERS
+# add_key_refused CONTAINER USERS LINES INPUT [MESSAGE]: add-key for bob refuses
+# INPUT for its lines LINES and no others, with MESSAGE if one is given, and the
+# users file is still USERS
 add_key_refused() {
-    local file
+    local form='^sftp-user: line ([0-9]+) of the input: ' got
     sftp_user 1 "$1" add-key bob <<<"$4"
-    grep -qw "$3" <<<"$ERRORS" || fail "the error does not name line $3 of: $4"
+    got=$(sed -E "s/$form.*/\1/" <<<"$ERRORS" | paste -sd ' ')
+    [[ $got == "$3" ]] || fail "not the errors of line $3, but of: $got"
+    [[ -z ${5-} ]] || grep -qxF "sftp-user: line $3 of the input: $5" <<<"$ERRORS" || fail "the error is not '$5'"
     # Every key starts like this
     [[ $ERRORS != *AAAA* && $ERRORS != *PlantedSecret* ]] || fail "the error repeats the line"
-    file=$(docker exec "$1" cat /etc/sftpserver/users)
-    [[ $file == "$2" ]] || fail "the users file changed after: $4"
+    expect_users "$1" "$2"
 }
 
 case_key_refused() {
     local c=$RUN_ID-key_refused one=$TMP/key_refused.one two=$TMP/key_refused.two
-    local three=$TMP/key_refused.three first second blob before input file
+    local three=$TMP/key_refused.three first second blob before input long call line
     make_key "$one" one
     make_key "$two" two
     make_key "$three" three
@@ -1281,33 +1358,71 @@ case_key_refused() {
     sftp_user 0 "$c" add-key bob <<<"$first"
     before=$(docker exec "$c" cat /etc/sftpserver/users)
 
-    # Options, cut off keys, wrong types, no key, a control character, and the
-    # key that is there already
+    # Options, cut off keys, wrong types, no key, and the key that is there
+    # already
     for input in "command=\"PlantedSecret\" $second" "cert-authority $second" "restrict $second" \
         "ssh-ed25519 ${blob:0:40} cut off" "ssh-ed25519 ${blob:0:41} cut off" "ssh-rsa $blob" \
-        "ssh-dss $blob" PlantedSecret "ssh-ed25519 $blob bell"$'\a' "$first" "${first% *} renamed"; do
+        "ssh-dss $blob" PlantedSecret "$first" "${first% *} renamed"; do
         add_key_refused "$c" "$before" 1 "$input"
     done
-    add_key_refused "$c" "$before" 2 "$second"$'\n'"${second% *} again"
-    # One bad line among good ones. Blank and comment lines count too.
-    add_key_refused "$c" "$before" 4 "# new keys"$'\n\n'"$second"$'\n'"restrict $second"$'\n'"$(<"$three.pub")"
-    for input in '' $'\n# only a comment\n\r'; do
-        sftp_user 1 "$c" add-key bob < <(printf %s "$input")
-        file=$(docker exec "$c" cat /etc/sftpserver/users)
-        [[ $file == "$before" ]] || fail "the users file changed after empty input"
+    # A comment could change the terminal of whoever lists the keys
+    for input in $'\xff\e[31m' $'bell\a' $'a\ttab'; do
+        add_key_refused "$c" "$before" 1 "ssh-ed25519 $blob $input" \
+            'the comment of the key holds a control character or is not UTF-8'
     done
-    sftp_user 1 "$c" add-key nobody-here <<<"$second"
+    add_key_refused "$c" "$before" 2 "$second"$'\n'"${second% *} again"
+    # A good key is not added when another is refused
+    add_key_refused "$c" "$before" 2 "$second"$'\n'"ssh-ed25519 ${blob:0:40}"
+    # Blank and comment lines count too
+    add_key_refused "$c" "$before" 4 "# new keys"$'\n\n'"$second"$'\n'"restrict $second"$'\n'"$(<"$three.pub")"
+    add_key_refused "$c" "$before" '1 3' "restrict $second"$'\n'"$second"$'\n'"cert-authority $second"
+    printf '\n# only a comment\n\r' >"$TMP/$c.comments"
+    for input in "$TMP/$c.comments" /dev/null; do
+        sftp_user 1 "$c" add-key bob <"$input"
+        [[ $ERRORS == *'there is no key in the input; pass it on stdin, with docker exec -i'* ]] ||
+            fail "the error does not say how to pass the keys"
+        expect_users "$c" "$before"
+    done
+    # More than 64 KiB, also with a line break as the first byte too many, which
+    # must not get lost with the keys after it
+    long=$(head -c 70000 /dev/zero | tr '\0' p)
+    line=$second$'\n#'
+    for input in "$line$long" "$line${long:0:65536-${#line}}"$'\n'"$(<"$three.pub")"; do
+        sftp_user 1 "$c" add-key bob < <(printf %s "$input")
+        [[ $ERRORS == *'the input is longer than 64 KiB'* ]] || fail "not refused for its length"
+        expect_users "$c" "$before"
+    done
+
+    for call in add-key 'add-key bob more' list-keys 'list-keys bob more' remove-key \
+        'remove-key bob' 'remove-key bob SHA256:x more'; do
+        # shellcheck disable=SC2086 # the words are the arguments
+        sftp_user 2 "$c" $call <<<"$second"
+    done
+    for call in 'add-key nobody-here' 'list-keys nobody-here' 'remove-key nobody-here SHA256:x'; do
+        # shellcheck disable=SC2086 # the words are the arguments
+        sftp_user 1 "$c" $call <<<"$second"
+    done
     sftp_user 1 "$c" remove-key bob "$(key_fingerprint "$two")"
-    file=$(docker exec "$c" cat /etc/sftpserver/users)
-    [[ $file == "$before" ]] || fail "the users file changed"
+    expect_users "$c" "$before"
     sftp_user 0 "$c" list
     listed bob keys=1
     key_denied "$c" bob "$two"
     key_denied "$c" bob "$three"
     key_logs_in "$c" bob "$one"
-    # What was refused is fine without its fault
-    sftp_user 0 "$c" add-key bob <<<"$second"
+
+    # What was refused is fine without its fault, and 64 KiB are not too much
+    sftp_user 0 "$c" add-key bob < <(printf %s "$line${long:0:65536-${#line}}")
+    [[ $OUTPUT == "$(key_fingerprint "$two") ssh-ed25519 two" ]] || fail "add-key does not print the one key it added"
     key_logs_in "$c" bob "$two"
+
+    # A key that ssh-keygen refuses can only be written by hand
+    docker exec "$c" sed -i '/^user bob$/a key ssh-ed25519 AAAA' /etc/sftpserver/users
+    line=$(docker exec "$c" grep -n '^key ssh-ed25519 AAAA$' /etc/sftpserver/users)
+    sftp_user 0 "$c" list-keys bob
+    [[ $OUTPUT == "$(key_fingerprint "$one") ssh-ed25519 one"$'\n'"$(key_fingerprint "$two") ssh-ed25519 two" ]] ||
+        fail "list-keys does not print the good keys"
+    [[ $ERRORS == "sftp-user: /etc/sftpserver/users:${line%%:*}: not a key that ssh-keygen reads" ]] ||
+        fail "list-keys does not warn with the line"
 }
 
 # add-key and remove-key leave alone what people wrote. The lines of eve end in
@@ -1317,7 +1432,7 @@ case_key_format() {
     local old spare new bare evekey evenew bob eve comment
     # Nothing on the way to the file may expand this
     # shellcheck disable=SC2016
-    comment='C:\new\table $HOME `id` "q" %s *'
+    comment='C:\new\table $HOME `id` "q" %s * Müller'
     for name in old spare evekey evenew; do
         make_key "$TMP/$c.$name" "$name"
     done
@@ -1343,10 +1458,7 @@ $spare
 # About eve
 user eve$cr
 $evekey"
-    docker volume create --label "$LABEL" "$volume" >/dev/null
-    docker run --rm -i --name "$c-prepare" --label "$LABEL" -v "$volume:/v" \
-        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' \
-        <<<"$bob"$'\n'"$eve"$'\n# The end'
+    users_volume "$volume" <<<"$bob"$'\n'"$eve"$'\n# The end'
     run_bare key_format -v "$volume:/etc/sftpserver"
     wait_ready "$c"
     key_logs_in "$c" bob "$TMP/$c.old"
@@ -1384,7 +1496,8 @@ $evekey"
 
 # --- homes and access -------------------------------------------------------
 
-# bob and dave share the home of alice. Removing one ends sessions.
+# bob and dave share the home of alice. Removing bob ends the sessions of bob
+# and of nobody else there.
 case_shared_home() {
     local c=$RUN_ID-shared_home file before homes
     server shared_home "${HARDENED[@]}"
@@ -1430,7 +1543,7 @@ EOF
         fail "set: not refused for the user ID"
     sftp_user 0 "$c" list
     [[ $OUTPUT == "$before" ]] || fail "list changed from:"$'\n'"$before"
-    [[ $(docker exec "$c" cat /etc/sftpserver/users) == "$file" ]] || fail "the users file changed"
+    expect_users "$c" "$file"
 
     # The same in a file that says it
     docker exec "$c" sed -i '/^user carol$/a home alice' /etc/sftpserver/users
@@ -1441,8 +1554,11 @@ EOF
     docker exec "$c" sed -i '/^user carol$/{n;d;}' /etc/sftpserver/users
 
     hold_session "$c" alice open
+    hold_session "$c" bob bobs alice
     sftp_user 0 "$c" remove bob
     [[ $OUTPUT == *'Its files are still in /home/alice/data.'* ]] || fail "remove does not name the home"
+    no_session "$c" bob remove
+    session_ended bobs
     probe_session "$c" alice open
     denied "$c" bob bob-secret
     docker exec "$c" cat /home/alice/data/file | cmp - "$TMP/$c.bob" || fail "the shared file is gone"
@@ -1451,7 +1567,7 @@ EOF
 
 # bob only reads in the home of alice, who writes there
 case_read_only() {
-    local c=$RUN_ID-read_only data=/home/alice/data before after group command commands
+    local c=$RUN_ID-read_only data=/home/alice/data before after group command commands out
     server read_only
     # As an image built on this one may do
     docker exec "$c" sed -i 's/^sftpreadonly:.*:/&root/' /usr/share/sftpserver/group
@@ -1495,6 +1611,13 @@ put $TMP/$c.up data/of-bob
 EOF
     sftp_user 0 "$c" set bob --read-only
     LOGIN=bob PASSWORD=bob-secret sftp_refused "$c" '/data/.*: Permission denied' "rm data/of-bob"
+
+    # An exec request, and a shell request
+    for command in id ''; do
+        out=$(echo id | LOGIN=bob PASSWORD=bob-secret ssh_to "$c" -T 127.0.0.1 ${command:+"$command"} 2>&1) || true
+        echo "$out"
+        [[ $out == *'This service allows sftp connections only.'* ]] || fail "not refused: '$command'"
+    done
 }
 
 case_user_set() {
@@ -1570,21 +1693,37 @@ case_user_set() {
     done
     sftp_user 0 "$c" list
     [[ $OUTPUT == "$before" ]] || fail "list changed from:"$'\n'"$before"
-    [[ $(docker exec "$c" cat /etc/sftpserver/users) == "$file" ]] || fail "the users file changed"
+    expect_users "$c" "$file"
+
+    # A new home belongs to the user's own ID
+    add_user "$c" dan --uid 2000
+    sftp_user 0 "$c" set dan --home dans
+    owner=$(owner_of "$c" /home/dans/data)
+    [[ $owner == 2000:1000 ]] || fail "data in the home of dan belongs to $owner"
+
+    # What the variables' user got at runtime stays over a restart
+    sftp_user 0 "$c" set primary --home prim --read-only
+    sftp_user 0 "$c" add-key primary <"$key.pub"
+    docker restart "$c" >/dev/null
+    session_ended open
+    wait_ready "$c"
+    sftp_user 0 "$c" list
+    listed primary home=prim access=read-only keys=1
+    logs_in "$c" primary "$PASSWORD"
+    key_logs_in "$c" primary "$key"
 }
 
 # One volume in two homes, read-only in the second: the start gives it to alice,
-# and bob must not keep the server from starting
+# and bob must not keep the server from starting. A new volume belongs to root,
+# and a user who is added at runtime gets it without a restart.
 case_shared_folder() {
     local c=$RUN_ID-shared_folder volume=$RUN_ID-shared_folder users=$RUN_ID-shared_folder-users
-    local owner command
+    local owner command logs name
     docker volume create --label "$LABEL" "$volume" >/dev/null
-    docker volume create --label "$LABEL" "$users" >/dev/null
     docker run --rm --name "$c-prepare" --label "$LABEL" -v "$volume:/v" \
         --entrypoint sh "$IMAGE" -c 'echo old >/v/file && chown 555:555 /v/file && chmod 600 /v/file'
     # bob first, so that the start meets the read-only mount before alice
-    docker run --rm -i --name "$c-users" --label "$LABEL" -v "$users:/v" \
-        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' <<EOF
+    users_volume "$users" <<EOF
 user bob
   password $SHA256
 user alice
@@ -1595,6 +1734,9 @@ EOF
     wait_ready "$c"
     owner=$(owner_of "$c" /home/alice/shared/file)
     [[ $owner == 1000:1000 ]] || fail "the file in the shared folder belongs to $owner, not 1000:1000"
+    logs=$(docker logs "$c" 2>&1)
+    grep -qx 'Some files in /home/bob could not be given to 1000:1000' <<<"$logs" ||
+        fail "the log does not name the home of bob"
 
     echo new >"$TMP/$c.new"
     PASSWORD=zoe-secret
@@ -1618,6 +1760,23 @@ put $TMP/askpass shared/file
 put $TMP/askpass shared/of-bob
 rm shared/of-alice
 EOF
+
+    for name in new new-ro; do
+        docker volume create --label "$LABEL" "$volume-$name" >/dev/null
+    done
+    server shared_folder-added "${HARDENED[@]}" -v "$volume-new:/home/alice/shared" \
+        -v "$volume-new:/home/bob/shared" -v "$volume-new-ro:/home/carol/shared:ro"
+    c=$c-added
+    PASSWORD=alice-secret
+    add_user "$c" alice
+    echo "put $TMP/askpass shared/first" | LOGIN=alice sftp_to "$c" || fail "alice cannot write to the new volume"
+    # It is in use now, and another user must not take it over
+    add_user "$c" bob --uid 2000
+    owner=$(owner_of "$c" /home/bob/shared)
+    [[ $owner == 1000:1000 ]] || fail "the shared folder belongs to $owner after adding bob"
+    echo "put $TMP/askpass shared/second" | LOGIN=alice sftp_to "$c" || fail "alice cannot write any more"
+    # What cannot be given away does not make add fail
+    add_user "$c" carol
 }
 
 # --- ending sessions --------------------------------------------------------
