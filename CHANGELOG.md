@@ -52,6 +52,7 @@ All notable changes for users of the image are documented here. Versions follow
   many of them can fail with "Too many authentication failures" before it asks
   for the password. Turn them off in the client with
   `-o PubkeyAuthentication=no`.
+- In test mode, a connection ends after 100 wrong passwords instead of 6.
 - Files that cannot be given to their user at the start are reported in the log.
   They no longer keep the server from starting.
 - `/etc/passwd`, `/etc/shadow` and `/etc/group` are symlinks to generated files.

@@ -2167,22 +2167,21 @@ case_test_mode_no_limit() {
     start_logged "$c-named" "$TEST_MODE" "Starting sshd for: $LOGIN"
 }
 
-# A client offers all its keys before the password, and sshd counts most of them
-# as attempts
+# A client offers all its keys before the password, and they use up the tries
 case_test_mode_many_keys() {
     local c=$RUN_ID-test_mode_many_keys key=$TMP/test_mode_many_keys.key i out offered rc=0
     # The first value of an option wins
     local SSH_OPTS=(-v -o "PreferredAuthentications=publickey,password" "${KEY_OPTS[@]}")
-    for ((i = 1; i <= 12; i++)); do
+    for ((i = 1; i <= 20; i++)); do
         make_key "$key$i" "$i"
         SSH_OPTS+=(-i "$key$i")
     done
     server test_mode_many_keys
     out=$(sftp_ls "$c" 2>&1) || rc=$?
     echo "$out"
-    ((rc == 0)) || fail "$LOGIN cannot log in with the password after 12 keys"
+    ((rc == 0)) || fail "$LOGIN cannot log in with the password after 20 keys"
     offered=$(grep -c 'Offering public key' <<<"$out") || true
-    ((offered == 12)) || fail "the client offered $offered keys, not 12"
+    ((offered == 20)) || fail "the client offered $offered keys, not 20"
 }
 
 # Production mode changes seven settings and nothing else, also for the users

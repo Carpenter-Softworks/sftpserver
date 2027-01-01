@@ -617,10 +617,10 @@ docker compose -f deploy/compose.yml ps
 docker compose -f deploy/compose.yml logs sftpserver
 ```
 
-If a client fails in production mode with "Too many authentication failures"
-before it asks for the password, its SSH agent holds many keys, and sshd gives
-up after a dozen. Turn them off with `sftp -o PubkeyAuthentication=no`, or name
-the right one with `sftp -i KEY -o IdentitiesOnly=yes`.
+If a client fails in production mode with "Too many authentication failures",
+its SSH agent usually holds too many keys. Name the right one with
+`sftp -i KEY -o IdentitiesOnly=yes`, or turn them off with
+`sftp -o PubkeyAuthentication=no` to use a password.
 
 If the server closes connections in production mode before it asks for a
 password, the log says why. With `penalty`, there were too many [failed
