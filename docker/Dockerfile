@@ -1,13 +1,23 @@
 FROM alpine:3.25.1@sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1
 
-COPY bash/entrypoint.sh .
+LABEL org.opencontainers.image.title="sftpserver" \
+      org.opencontainers.image.description="SFTP server for integration tests" \
+      org.opencontainers.image.source="https://github.com/Carpenter-Softworks/sftpserver" \
+      org.opencontainers.image.vendor="Carpenter Softworks" \
+      org.opencontainers.image.licenses="MIT"
 
-RUN apk add --no-cache openssh-server tzdata && \
-    chmod +x /entrypoint.sh
- 
+# The upgrade brings fixes that are newer than the base image. Versions are not
+# pinned: Alpine removes old ones, so a pin would break later builds.
+# hadolint ignore=DL3018
+RUN apk upgrade --no-cache && \
+    apk add --no-cache openssh-server tzdata
+
+COPY --chmod=755 bash/entrypoint.sh /entrypoint.sh
+
 EXPOSE 22
 
-ENTRYPOINT ["/entrypoint.sh"]
+# Looks for the listening socket: a connection would add a line to sshd's log
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 --start-period=10s --start-interval=1s \
+    CMD ["sh", "-c", "netstat -ltn | grep -q ':22 '"]
 
-HEALTHCHECK --interval=10s --timeout=3s --retries=3 --start-period=10s \
-    CMD nc -z 127.0.0.1 22 || exit 1
+ENTRYPOINT ["/entrypoint.sh"]
