@@ -2787,6 +2787,8 @@ case_compose_shipped() {
     check_shipped "the list of volumes" "$got" "$want"
 
     config=$(docker compose --project-directory "$dir" -f "$dir/compose.yml" config)
+    got=$(grep '^    image:' <<<"$config")
+    check_shipped "the image of compose.yml" "$got" '    image: ghcr.io/carpenter-softworks/sftpserver:1'
     got=$(published "$config")
     check_shipped "the port of compose.yml" "$got" 127.0.0.1:2222
     ((bad == 0)) || fail "see above"

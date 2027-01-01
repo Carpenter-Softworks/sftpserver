@@ -195,6 +195,9 @@ docker compose -f deploy/compose.production.yml pull
 docker compose -f deploy/compose.production.yml up -d
 ```
 
+After a new major version, change the image tag in the file too. The
+[changelog](CHANGELOG.md) says what breaks.
+
 ## Users
 
 In test mode, variables can create the first user. Since 2.0.0, `sftp-user`
@@ -424,7 +427,8 @@ new name, and the old user finds an empty folder.
 
 The volumes survive restarts and upgrades. This deletes them, to start over with
 no files, no users and new host keys. In production, it takes
-`deploy/compose.production.yml`:
+`deploy/compose.production.yml`, and volumes that you took over from 1.x need
+`docker volume rm`:
 
 ```bash
 docker compose -f deploy/compose.yml down -v
@@ -531,14 +535,14 @@ OpenSSH, the algorithms they offer, and the text of the log.
 
 - **Sessions:** the production Compose file allows about 170 at once, and
   nothing limits how many of them one user has. When all are taken, nobody can
-  log in, `docker exec` fails and the container becomes unhealthy. This makes
-  room and disables the user:
+  log in, `docker exec` fails and the container becomes unhealthy. `docker top`
+  still shows whose sessions they are. This makes room and disables the user:
 
   ```bash
   C=sftpserver-production-sftpserver-1
   docker update --pids-limit -1 $C &&
-    docker exec $C sftp-user disable NAME &&
-    docker update --pids-limit 512 $C
+    docker exec $C sftp-user disable NAME
+  docker update --pids-limit 512 $C
   ```
 
 - **Disk:** nothing limits how much a user can upload. Put the volumes that
@@ -569,10 +573,11 @@ If the server closes connections in production mode before it asks for a
 password, the log says why. With `penalty`, there were too many [failed
 logins](#failed-logins) from that address: wait a few minutes. With
 `MaxStartups`, too many logins were in progress at once, from that address or
-from all.
+from all. `fork: Resource temporarily unavailable`, before or after the
+password, means that all sessions are [taken](#limits).
 
 ## Development
 
 `make build` builds the image as `ghcr.io/carpenter-softworks/sftpserver:dev`,
-and `make test` tests it. To run it with Compose, set `VERSION=dev` in
-`deploy/.env`. [`AGENTS.md`](AGENTS.md) describes the layout and the gates.
+and `make test` tests it. To run it with `deploy/compose.yml`, set `VERSION=dev`
+in `deploy/.env`. [`AGENTS.md`](AGENTS.md) describes the layout and the gates.
