@@ -1,7 +1,8 @@
 # sftpserver
 
-An SFTP server in a container for integration tests, published by Carpenter
-Softworks under the MIT license. It runs OpenSSH on Alpine Linux.
+An SFTP server in a container, for integration tests and for production,
+published by Carpenter Softworks under the MIT license. It runs OpenSSH on
+Alpine Linux. Test mode is the default and has to stay as easy to use as it is.
 
 Read `docs/decisions.md` before proposing a design: it records what is settled
 and which alternatives were rejected. Record a new load-bearing decision there,
@@ -16,10 +17,13 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
   alone reads and writes `/etc/sftpserver/users`, and generates the account
   files and the authorized keys in `/run/sftpserver` from it. POSIX shell too.
 - `docker/sshd_config`: the server's configuration. Nothing changes it at
-  startup.
+  startup. `docker/sshd_config.production` has what differs in production mode,
+  and includes it.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
   `.dockerignore` excludes every file it does not name.
-- `deploy/`: the Compose file for users, with its example settings.
+- `deploy/`: the Compose files for users. `compose.yml` with its example
+  settings is for tests, `compose.production.yml` for production, and
+  `compose.shared-folder.yml` is an example to use on top of one of them.
 - `tests/run.sh`: the integration tests. They start throwaway containers of
   the image on random loopback ports and remove them afterwards.
 
@@ -36,8 +40,7 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 - `make test`: builds the image and runs the integration tests. It needs
   Docker with Compose and an OpenSSH client, 8.4 or later. To run single cases,
   name them after `make build`: `tests/run.sh login_ok restart`. `IMAGE`
-  selects another image; the Compose cases need it to be a tag of
-  `ghcr.io/carpenter-softworks/sftpserver`.
+  selects another image.
 - `make gate`: `make lint-repo` and `make test`. Run it before a push.
   `make hooks` installs it as a push hook, once per clone and after each devkit
   bump.

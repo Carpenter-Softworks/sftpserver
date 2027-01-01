@@ -1,7 +1,7 @@
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 LABEL org.opencontainers.image.title="sftpserver" \
-      org.opencontainers.image.description="SFTP server for integration tests" \
+      org.opencontainers.image.description="SFTP server for tests and production, based on OpenSSH" \
       org.opencontainers.image.source="https://github.com/Carpenter-Softworks/sftpserver" \
       org.opencontainers.image.vendor="Carpenter Softworks" \
       org.opencontainers.image.licenses="MIT"
@@ -27,7 +27,7 @@ RUN apk upgrade --no-cache && \
 
 COPY --chmod=755 bash/entrypoint.sh /entrypoint.sh
 COPY --chmod=755 bash/sftp-user.sh /usr/local/bin/sftp-user
-COPY --chmod=644 docker/sshd_config /etc/ssh/sshd_config
+COPY --chmod=644 docker/sshd_config docker/sshd_config.production /etc/ssh/
 
 EXPOSE 22
 

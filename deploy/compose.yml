@@ -3,13 +3,13 @@ services:
     image: ghcr.io/carpenter-softworks/sftpserver:${VERSION:-latest}
     restart: unless-stopped
     # What the entrypoint, sftp-user and sshd need, and nothing else.
-    # DAC_READ_SEARCH lets the entrypoint look into folders that users made
-    # private.
+    # DAC_OVERRIDE lets the entrypoint look into folders that users made private.
+    # DAC_READ_SEARCH would do too, but can lead out of the container.
     cap_drop:
       - ALL
     cap_add:
       - CHOWN
-      - DAC_READ_SEARCH
+      - DAC_OVERRIDE
       - FOWNER
       - SETGID
       - SETUID

@@ -152,7 +152,7 @@ jobs:
             --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             --label "org.opencontainers.image.created=$created" \
-            --annotation "index:org.opencontainers.image.description=SFTP server for integration tests" \
+            --annotation "index:org.opencontainers.image.description=SFTP server for tests and production, based on OpenSSH" \
             "${tags[@]}" \
             --metadata-file "$RUNNER_TEMP/metadata.json" \
             --push .

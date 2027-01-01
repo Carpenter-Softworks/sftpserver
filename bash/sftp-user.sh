@@ -155,9 +155,9 @@ END {
     # Without this, an unknown mode would print an empty users file
     if (mode !~ /^(check|state|list|homes|passwd|shadow|members|authorized|keys|input|add|set|delete)$/)
         report("unknown mode " mode)
-    # Users of one home need one ID, read-only ones too: the start gives all of it
-    # to that ID, and writers with different ones would lock each other out. Only
-    # without other mistakes, which would show up here a second time.
+    # Users of one home need one ID, read-only ones too: the start gives all of
+    # data to that ID, and writers with different ones would lock each other out.
+    # Only without other mistakes, which would show up here a second time.
     where = file
     if (!bad)
         for (i = 1; i <= count; i++) {
@@ -585,7 +585,12 @@ list)
     ;;
 apply)
     lock
-    [ -f "$users" ] || die "there is no file $users"
+    # Without a users file there are no users, and sshd still needs the account
+    # files. Docker creates a folder there if the file to mount does not exist.
+    if [ ! -f "$users" ]; then
+        [ ! -e "$users" ] && [ ! -L "$users" ] || die "$users is not a file"
+        echo "There is no file $users, and so no users" >&2
+    fi
     prepare_homes "$users" "$users"
     change
     ;;
@@ -672,6 +677,6 @@ remove)
     # failure leaves a user that is still listed
     disable_user
     change delete
-    echo "Removed $SFTP_TARGET. Its files are still in /home/$home/data."
+    echo "Removed $SFTP_TARGET. Their files are still in /home/$home/data."
     ;;
 esac

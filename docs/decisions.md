@@ -19,7 +19,8 @@ Decision: each login is locked into a home, several logins may use the same
 home, and any of them can be read-only. Logins share one UID by default, so that
 they can overwrite each other's files. The logins of one home must have the same
 UID. A single folder is shared between two homes by mounting one Docker volume
-into both, next to `data`. So every start gives everything in a home to its UID.
+into both, next to `data`. Every start gives everything in `data` to the UID of
+the home, and next to it only what belongs to root, such as a new volume.
 
 Rejected:
 
@@ -28,6 +29,11 @@ Rejected:
   overwrite each other's uploads, which arrive with mode `0644`.
 - **Different UIDs in one home, with the files given to the first of them.** The
   others could then no longer change the files that they uploaded.
+- **Giving away everything next to `data`.** Tests mount folders of the host
+  there, and the files would change their owner on the host.
+- **Giving away nothing next to `data`, as in 1.0.0.** A new volume belongs to
+  root, and so does what an administrator copies into it. Users could not write
+  there.
 - **Shared folders below `data`.** A user can put a link there beforehand, and
   Docker mounts the volume where it leads.
 - **Bind mounts made inside the container.** They need the capability
@@ -36,7 +42,8 @@ Rejected:
 Consequences: the paths of 1.0.0 stay as they are. Files do not show which login
 uploaded them, since the logins of one home share a UID. The users of a
 shared folder need the same UID too, except where it is mounted read-only, but
-nothing can check that.
+nothing can check that. Files of another owner in such a folder keep it, and
+somebody has to change it by hand.
 
 ## ADR-2: The web GUI is a second image, on Quarkus and Qute
 
@@ -112,3 +119,53 @@ Consequences: whoever runs the command sees a conflict at once, while a start
 overwrites the password silently. A program that manages the users, such as the
 GUI of 3.0.0, cannot change the password of the variables' user or remove them
 until the password variable is gone.
+
+## ADR-4: Production is a mode of the same image, and tests are the default
+
+**Status:** Proposed
+**Date:** 2027-01-01
+
+Context: the image was made for integration tests. They need a server from one
+command, with a password in a variable and no limit on failed logins. Both are
+risks in production. 2.0.0 has to serve both uses.
+
+Decision: one variable, `CARPENTER_SFTP_MODE`, chooses between `test`, the
+default, and `production`. Production mode limits failed logins with OpenSSH's
+own penalties and the logins in progress per address. It refuses to start with
+the variables of the first user, or without volumes for the homes, the users and
+the host keys. Its first user comes from `sftp-user` or a mounted users file.
+What sshd does differently is in one short file, which includes the
+configuration of test mode. An unknown or empty mode stops the start.
+
+Each mode has a Compose file that stands alone, as a project with volumes of its
+own. The one for production publishes its port on all IPv4 addresses. It leaves
+out IPv6, where all clients would have the address of Docker's proxy.
+
+Rejected:
+
+- **Production as the default.** It is safer for people who skip the README, but
+  every test that runs the image today would stop until it sets the mode. The
+  log names the mode instead.
+- **An argument of the container.** It would be a second kind of setting next to
+  the variables.
+- **Only an example configuration to mount.** It cannot refuse anything.
+- **Warnings in place of refusals.** The loss of users and host keys would show
+  only when the container is replaced.
+- **`CARPENTER_SFTP_PASSWORD_FILE` for the first user.** It is one more variable
+  to support for good, and the file keeps a password in plain text.
+- **Keys only.** Some clients cannot use them. The README recommends keys.
+- **No penalty for the address of Docker's gateway.** Where all clients share
+  it, guessing would be unlimited, and nobody would notice.
+- **A Compose file for production on top of the one for tests.** Whoever forgets
+  the second file once starts the server in test mode.
+- **One Compose project for both modes.** It would keep the volumes in an
+  upgrade. But a command for the tests would replace or delete production, and
+  test users with known passwords would come along.
+- **Publishing the production port on `127.0.0.1`.** All clients would then come
+  through one address, and could lock each other out.
+
+Consequences: clients that share an address can lock each other out for a while.
+Users of one server share a user ID by default (ADR-1), so only the home
+separates them. One user can take all sessions, since OpenSSH has no limit per
+user. File transfers are not logged. A new reason for production mode to refuse
+a start needs a new major version, unless it fixes a vulnerability.

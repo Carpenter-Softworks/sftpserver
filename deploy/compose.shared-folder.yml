@@ -1,0 +1,14 @@
+# One folder that two users share, on top of the production file:
+# docker compose -f compose.production.yml -f compose.shared-folder.yml up -d
+# Every later command needs both files too.
+# alice and bob are examples: add users of these names, or change the paths.
+# alice can write to shared, bob can only read it. The folder is next to data,
+# never below it: a user could redirect a mount below data with a link.
+services:
+  sftpserver:
+    volumes:
+      - sftp-shared:/home/alice/shared
+      - sftp-shared:/home/bob/shared:ro
+
+volumes:
+  sftp-shared:
