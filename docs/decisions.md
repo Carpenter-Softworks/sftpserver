@@ -78,6 +78,10 @@ or to remove that user. Without the variable, the file alone counts.
 `CARPENTER_SFTP_UID` and `CARPENTER_SFTP_GID` are settings of the whole server
 and not part of the file, where a user may have an ID of their own.
 
+The file has one setting per line below each user, and the command keeps the
+comments in it. `passwd`, `shadow` and `group` are generated from it as a whole
+and switched at once, so no login sees half a change.
+
 Rejected:
 
 - **The variables only create the user.** A password changed in `.env` would not
@@ -86,7 +90,12 @@ Rejected:
   setting the variable back to an earlier value would do nothing.
 - **The user ID of the variable is copied into the file.** Changing the variable
   would then no longer reach the users that exist already.
+- **One line per user, like `passwd`.** Several keys of a user do not fit on it.
+- **YAML or JSON.** It needs a parser in the image.
+- **`adduser` at runtime.** It refuses a user ID that is in use, and it changes
+  the account files one after the other.
 
-Consequences: whoever causes a conflict sees the error on their own terminal. A
-program that manages the users, such as the GUI of 3.0.0, cannot manage the user
-of the variables until the password variable is gone.
+Consequences: whoever runs the command sees a conflict at once, while a start
+overwrites the password silently. A program that manages the users, such as the
+GUI of 3.0.0, cannot change the password of the variables' user or remove them
+until the password variable is gone.

@@ -2,8 +2,9 @@ services:
   sftpserver:
     image: ghcr.io/carpenter-softworks/sftpserver:${VERSION:-latest}
     restart: unless-stopped
-    # What the entrypoint and sshd need, and nothing else. DAC_READ_SEARCH lets
-    # the entrypoint look into folders that users made private.
+    # What the entrypoint, sftp-user and sshd need, and nothing else.
+    # DAC_READ_SEARCH lets the entrypoint look into folders that users made
+    # private.
     cap_drop:
       - ALL
     cap_add:
@@ -20,7 +21,7 @@ services:
     environment:
       TZ: ${CARPENTER_SFTP_TIMEZONE:-UTC}
       CARPENTER_SFTP_USER: ${CARPENTER_SFTP_USER:-carpenter}
-      CARPENTER_SFTP_PASSWORD: ${CARPENTER_SFTP_PASSWORD:?must be set in .env}
+      CARPENTER_SFTP_PASSWORD: ${CARPENTER_SFTP_PASSWORD:-}
       CARPENTER_SFTP_UID: ${CARPENTER_SFTP_UID:-1000}
       CARPENTER_SFTP_GID: ${CARPENTER_SFTP_GID:-1000}
     ports:

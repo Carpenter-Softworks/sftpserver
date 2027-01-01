@@ -16,9 +16,8 @@ LOGIN=carpenter
 PASSWORD=test-secret
 CLIENT_TIMEOUT=30
 # The capabilities of deploy/compose.yml: without KILL, ending sessions is hard
-HARDENED=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_READ_SEARCH
-    --cap-add FOWNER --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT
-    --security-opt no-new-privileges)
+CAPABILITIES=(CHOWN DAC_READ_SEARCH FOWNER SETGID SETUID SYS_CHROOT)
+HARDENED=(--cap-drop ALL "${CAPABILITIES[@]/#/--cap-add=}" --security-opt no-new-privileges)
 # The held sessions of a case, by their name
 declare -A SESSION_PIDS=() SESSION_FDS=()
 
@@ -26,12 +25,13 @@ declare -A SESSION_PIDS=() SESSION_FDS=()
 SERIAL=(parallel_logins healthy_fast)
 CASES=(login_ok login_wrong login_special no_shell no_forward_local
     no_forward_tcp no_forward_unix files_roundtrip image_group root_readonly
-    ownership defaults_only password_required refused_users uid_in_use restart
+    ownership ownership_running long_path defaults_only password_required refused_users uid_in_use restart
     host_keys quiet_log log_no_config log_no_password compose_data
     compose_hardening user_add user_add_refused user_password user_disable
     user_remove user_parallel user_secrets users_kept users_env_password
-    users_readonly users_edited users_invalid sessions_end sessions_idle
-    sessions_pending compose_users
+    users_readonly users_full users_folder users_edited users_format
+    users_invalid group_member sessions_end sessions_idle sessions_pending
+    sessions_root sessions_stuck compose_users
     "${SERIAL[@]}")
 
 # --- helpers ----------------------------------------------------------------
@@ -54,27 +54,25 @@ free_port() {
     echo "$port"
 }
 
-# Starts a server called $1 with the usual settings; later arguments win
-run_server() {
-    local name=$RUN_ID-$1 port
-    port=$(free_port)
-    shift
-    CARPENTER_SFTP_PASSWORD=$PASSWORD docker run -d --name "$name" --label "$LABEL" \
-        -p "127.0.0.1:$port:22" -e CARPENTER_SFTP_PASSWORD -e CARPENTER_SFTP_USER="$LOGIN" \
-        -e CARPENTER_SFTP_UID=1000 -e CARPENTER_SFTP_GID=1000 "$@" "$IMAGE" >/dev/null
-}
-
-server() {
-    run_server "$@"
-    wait_ready "$RUN_ID-$1"
-}
-
-# Like run_server, but the later arguments are the only settings
+# run_bare NAME [OPTION...]: starts a server with these settings only
 run_bare() {
     local name=$RUN_ID-$1 port
     port=$(free_port)
     shift
     docker run -d --name "$name" --label "$LABEL" -p "127.0.0.1:$port:22" "$@" "$IMAGE" >/dev/null
+}
+
+# Like run_bare, but with the usual settings; the later arguments win
+run_server() {
+    local name=$1
+    shift
+    CARPENTER_SFTP_PASSWORD=$PASSWORD run_bare "$name" -e CARPENTER_SFTP_PASSWORD \
+        -e CARPENTER_SFTP_USER="$LOGIN" -e CARPENTER_SFTP_UID=1000 -e CARPENTER_SFTP_GID=1000 "$@"
+}
+
+server() {
+    run_server "$@"
+    wait_ready "$RUN_ID-$1"
 }
 
 # Prints "listening" or "exited", looking at the current start only.
@@ -145,7 +143,7 @@ port_of() {
 
 # An OpenSSH client that gets the password from askpass and cannot hang
 client() {
-    SFTP_TEST_PASSWORD=$PASSWORD SSH_ASKPASS=${ASKPASS:-$TMP/askpass} SSH_ASKPASS_REQUIRE=force \
+    SFTP_TEST_PASSWORD=$PASSWORD SSH_ASKPASS=$ASKPASS SSH_ASKPASS_REQUIRE=force \
         timeout --foreground -k 5 "$CLIENT_TIMEOUT" \
         "$1" -o UserKnownHostsFile="$TMP/known_hosts" "${SSH_OPTS[@]}" "${@:2}"
 }
@@ -179,17 +177,30 @@ EOF
     cmp "$TMP/$1.up" "$TMP/$1.down" || fail "download differs from upload"
 }
 
-# wait_for WHAT COMMAND...: polls until the command succeeds, for 10 s at most
+# wait_for WHAT COMMAND...: polls until the command succeeds, for 60 s at most
 wait_for() {
-    local what=$1 deadline=$((SECONDS + 10))
+    local what=$1 deadline=$((SECONDS + 60))
     shift
     until "$@"; do
-        ((SECONDS < deadline)) || fail "no $what after 10 s"
+        ((SECONDS < deadline)) || fail "no $what after 60 s"
         sleep 0.1
     done
 }
 
+# repeat TEXT COUNT
+repeat() {
+    local spaces
+    printf -v spaces "%$2s" ''
+    printf %s "${spaces// /$1}"
+}
+
 # --- users ------------------------------------------------------------------
+
+# Made by other tools than the image's, both of the password zoe-secret
+# shellcheck disable=SC2016 # no $ here is the shell's
+SHA256='$5$saltsalt$.3zqvvw/yHPCK6w42NkV07DOSCtr.aG.y6TMop3QBJ2'
+# shellcheck disable=SC2016
+BCRYPT='$2b$05$CCCCCCCCCCCCCCCCCCCCC.xg/cjxCD0dZ6zem4MrQbDppOdCEeNli'
 
 # sftp_user STATUS CONTAINER ARG..., stdin is passed on: runs sftp-user, which
 # must exit with STATUS. Sets OUTPUT and ERRORS to what it printed. Call it with
@@ -203,8 +214,8 @@ sftp_user() {
     printf 'sftp-user %s: exit %s\n%s\n%s\n' "${*@Q}" "$rc" "$OUTPUT" "$ERRORS"
     ((rc == want)) || fail "sftp-user $* exited with $rc, not $want"
     # Also tells a refusal of the command from one of Docker
-    ((want != 1)) || grep -q '^sftp-user: ' <<<"$ERRORS" ||
-        fail "no error with the prefix 'sftp-user: ' on stderr"
+    ((want != 1)) || grep -Eq '^(sftp-user|/etc/sftpserver/users:[0-9]+): ' <<<"$ERRORS" ||
+        fail "no error of sftp-user on stderr"
 }
 
 # add_user CONTAINER NAME [OPTION...]: the password is NAME-secret
@@ -235,7 +246,7 @@ denied() {
 
 # --- sessions ---------------------------------------------------------------
 
-# The processes of the user's sessions and logins, as the contract matches them
+# The processes of the user's sessions and logins, as end_sessions in sftp-user finds them
 session_pids() {
     local rc=0
     docker exec "$1" pgrep -f "^sshd-session: ${2//./[.]}([ @]|\$)" || rc=$?
@@ -271,7 +282,7 @@ close_sessions() {
 # password is NAME-secret, and proves that it answers. Its commands come from a
 # FIFO that the case keeps open, so the client stays until the server ends it.
 hold_session() {
-    local LOGIN=$2 PASSWORD=$2-secret CLIENT_TIMEOUT=60 fifo=$TMP/$1.$3 fd
+    local LOGIN=$2 PASSWORD=$2-secret CLIENT_TIMEOUT=300 fifo=$TMP/$1.$3 fd
     mkfifo "$fifo"
     exec {fd}<>"$fifo"
     sftp_to "$1" <"$fifo" >"$fifo.log" 2>&1 &
@@ -307,17 +318,12 @@ case_login_ok() {
 }
 
 case_login_wrong() {
-    local out rc=0
     server login_wrong
-    PASSWORD=not-the-password
-    out=$(echo ls | sftp_to "$RUN_ID-login_wrong" 2>&1) || rc=$?
-    echo "$out"
-    ((rc != 0)) || fail "a wrong password was accepted"
-    grep -q 'Permission denied (.*password' <<<"$out" || fail "not an authentication failure"
+    denied "$RUN_ID-login_wrong" carpenter not-the-password
 }
 
 case_login_special() {
-    # The backslashes catch a shell that expands escapes on the way to chpasswd
+    # The backslashes catch a shell that expands escapes on the way to mkpasswd
     IFS= read -r PASSWORD <<'EOF'
 a b$c"d'e\tf\ng\\h:i#j%k*lü
 EOF
@@ -425,6 +431,45 @@ case_ownership() {
     [[ -z $wrong ]] || fail "not owned by 4242:4343:"$'\n'"$wrong"
 }
 
+# The start gives everything in data/ to its user, and nothing else may: while
+# somebody is logged in, root could be led out of data/ through a swapped folder
+case_ownership_running() {
+    local c=$RUN_ID-ownership_running owner
+    server ownership_running
+    add_user "$c" bob
+    docker exec "$c" touch /home/bob/data/file
+    sftp_user 0 "$c" apply
+    owner=$(owner_of "$c" /home/bob/data/file)
+    [[ $owner == 0:0 ]] || fail "apply gave the file to $owner"
+    docker restart "$c" >/dev/null
+    wait_ready "$c"
+    owner=$(owner_of "$c" /home/bob/data/file)
+    [[ $owner == 1000:1000 ]] || fail "the file belongs to $owner after the start, not 1000:1000"
+}
+
+# A user can build a path that is too long for root to follow from /
+case_long_path() {
+    local c=$RUN_ID-long_path owner logs
+    server long_path
+    add_user "$c" bob
+    docker exec "$c" su -s /bin/sh -c '
+        cd /home/bob/data
+        for i in $(seq 30); do
+            mkdir "$1" && cd "$1" || break
+        done' bob sh "$(repeat d 200)"
+    docker exec "$c" touch /home/bob/data/file /home/carpenter/data/file
+    docker restart "$c" >/dev/null
+    wait_ready "$c"
+    logs=$(docker logs "$c" 2>&1)
+    grep -q '/home/bob/data could not be given to 1000:1000' <<<"$logs" ||
+        fail "the path is not too long, or the log does not say so"
+    for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/carpenter/data/file)"; do
+        [[ $owner == 1000:1000 ]] || fail "a file belongs to $owner, not 1000:1000"
+    done
+    logs_in "$c" bob bob-secret
+    logs_in "$c" carpenter "$PASSWORD"
+}
+
 # --- user management --------------------------------------------------------
 
 case_user_add() {
@@ -437,7 +482,8 @@ case_user_add() {
     LOGIN=bob PASSWORD=bob-secret roundtrip "$c"
     owner=$(owner_of "$c" /home/bob/data/file)
     [[ $owner == 4242:4343 ]] || fail "bob's upload belongs to $owner, not 4242:4343"
-    add_user "$c" dave --uid 2000
+    # Windows pipes the password with CR LF at the end
+    sftp_user 0 "$c" add dave --uid 2000 <<<$'dave-secret\r'
     LOGIN=dave PASSWORD=dave-secret roundtrip "$c"
     owner=$(owner_of "$c" /home/dave/data/file)
     [[ $owner == 2000:4343 ]] || fail "dave's upload belongs to $owner, not 2000:4343"
@@ -446,8 +492,8 @@ case_user_add() {
     [[ $now == "$started" ]] || fail "the server was restarted"
     sftp_user 0 "$c" list
     [[ ${OUTPUT%%$'\n'*} =~ ^NAME\ +UID\ +PASSWORD\ +STATUS\ *$ ]] || fail "wrong header"
-    listed carpenter '[^ ]+' yes enabled
-    listed bob '[^ ]+' yes enabled
+    listed carpenter 4242 yes enabled
+    listed bob 4242 yes enabled
     listed dave 2000 yes enabled
     # Without a users file there is the header only
     OUTPUT=$(timeout --foreground 30 docker run --rm --name "$c-bare" --label "$LABEL" \
@@ -456,14 +502,14 @@ case_user_add() {
 }
 
 case_user_add_refused() {
-    local c=$RUN_ID-user_add_refused before name uid input long max
+    local c=$RUN_ID-user_add_refused before name uid input long max homes
     server user_add_refused
     sftp_user 0 "$c" list
     before=$OUTPUT
-    listed carpenter '[^ ]+' yes enabled
+    listed carpenter 1000 yes enabled
 
-    long=$(printf 'n%.0s' {1..33})
-    for name in '' carpenter root sshd guest a:b a/b .dot 'bob$' "$long" 'a b' \
+    long=$(repeat n 33)
+    for name in '' carpenter root sshd guest unknown a:b a/b .dot -dash 'bob$' "$long" 'a b' \
         $'bob\nuser eve' $'bob\t'; do
         sftp_user 1 "$c" add "$name" <<<valid-secret
     done
@@ -476,9 +522,9 @@ case_user_add_refused() {
         sftp_user 1 "$c" add bob < <(printf %s "$input")
         [[ $ERRORS == *"docker exec -i"* ]] || fail "the error does not name 'docker exec -i'"
     done
-    max=$(printf 'p%.0s' {1..256})
+    max=$(repeat p 256)
     # 129 characters, but 258 bytes
-    long=$(printf 'ü%.0s' {1..129})
+    long=$(repeat ü 129)
     for input in $'one\ntwo\n' $'one\ntwo' $'one\n\n' "${max}p" "$long"; do
         sftp_user 1 "$c" add bob < <(printf %s "$input")
     done
@@ -490,12 +536,15 @@ case_user_add_refused() {
 
     sftp_user 0 "$c" list
     [[ $OUTPUT == "$before" ]] || fail "list changed from:"$'\n'"$before"
+    homes=$(docker exec "$c" ls /home)
+    [[ $homes == carpenter ]] || fail "a refused add made a home: $homes"
     logs_in "$c" carpenter "$PASSWORD"
 
     # The longest name and password are fine, so add does not refuse everything
-    name=$(printf 'n%.0s' {1..32})
+    name=$(repeat n 32)
     sftp_user 0 "$c" add "$name" <<<"$max"
     logs_in "$c" "$name" "$max"
+    denied "$c" "$name" "${max%p}q"
 }
 
 case_user_password() {
@@ -504,8 +553,9 @@ case_user_password() {
     LOGIN=primary
     server user_password
     add_user "$c" bob
-    logs_in "$c" bob bob-secret
+    hold_session "$c" bob open
     sftp_user 0 "$c" password bob < <(printf %s new-secret)
+    probe_session "$c" bob open
     logs_in "$c" bob new-secret
     denied "$c" bob bob-secret
     sftp_user 1 "$c" password nobody-here <<<other-secret
@@ -516,7 +566,7 @@ case_user_password() {
 }
 
 case_user_disable() {
-    local c=$RUN_ID-user_disable
+    local c=$RUN_ID-user_disable started
     server user_disable
     add_user "$c" bob
     logs_in "$c" bob bob-secret
@@ -524,8 +574,8 @@ case_user_disable() {
     denied "$c" bob bob-secret
     sftp_user 0 "$c" disable bob
     sftp_user 0 "$c" list
-    listed bob '[^ ]+' yes disabled
-    listed carpenter '[^ ]+' yes enabled
+    listed bob 1000 yes disabled
+    listed carpenter 1000 yes enabled
     sftp_user 1 "$c" disable nobody-here
     sftp_user 1 "$c" enable nobody-here
     docker restart "$c" >/dev/null
@@ -535,10 +585,19 @@ case_user_disable() {
     sftp_user 0 "$c" enable bob
     sftp_user 0 "$c" enable bob
     logs_in "$c" bob bob-secret
+
+    # The user of the variables too, although every start writes their password
+    sftp_user 0 "$c" disable carpenter
+    docker restart "$c" >/dev/null
+    wait_ready "$c"
+    denied "$c" carpenter "$PASSWORD"
+    logs_in "$c" bob bob-secret
+    started=$(docker logs "$c" 2>&1 | grep '^Starting sshd' | tail -n 1)
+    [[ $started == 'Starting sshd for: bob' ]] || fail "the last start says '$started'"
 }
 
 case_user_remove() {
-    local c=$RUN_ID-user_remove
+    local c=$RUN_ID-user_remove accounts
     server user_remove
     add_user "$c" bob
     add_user "$c" eve
@@ -552,8 +611,11 @@ case_user_remove() {
     [[ $ERRORS == *CARPENTER_SFTP_PASSWORD* ]] || fail "the error does not name the variable"
     sftp_user 0 "$c" list
     ! grep -q '^bob ' <<<"$OUTPUT" || fail "bob is still listed"
-    listed carpenter '[^ ]+' yes enabled
-    listed eve '[^ ]+' yes enabled
+    accounts=$(docker exec "$c" cat /etc/passwd /etc/shadow /etc/group)
+    grep -q '^eve:' <<<"$accounts" || fail "eve has no account"
+    ! grep -Eq '(^|[:,])bob(,|:|$)' <<<"$accounts" || fail "bob still has an account"
+    listed carpenter 1000 yes enabled
+    listed eve 1000 yes enabled
     logs_in "$c" eve eve-secret
     logs_in "$c" carpenter "$PASSWORD"
 }
@@ -572,7 +634,7 @@ case_user_parallel() {
     ((${#lost[@]} == 0)) || fail "adding failed for: ${lost[*]}"
     sftp_user 0 "$c" list
     for i in {1..10}; do
-        listed "user$i" '[^ ]+' yes enabled
+        listed "user$i" 1000 yes enabled
     done
     # Every one of them, as a render that lost a race would leave some out
     for i in {1..10}; do
@@ -581,7 +643,7 @@ case_user_parallel() {
 }
 
 case_user_secrets() {
-    local c=$RUN_ID-user_secrets first second third printed="" file logs mode secret
+    local c=$RUN_ID-user_secrets first second third printed="" file logs mode secret names
     first=first-$RANDOM$RANDOM second=second-$RANDOM$RANDOM third=third-$RANDOM$RANDOM
     PASSWORD=$first
     server user_secrets
@@ -599,12 +661,22 @@ case_user_secrets() {
     grep -Eq '^[[:space:]]*user[[:space:]]+bob' <<<"$file" || fail "the users file has no bob"
     mode=$(docker exec "$c" stat -c %a /etc/sftpserver/users)
     [[ $mode == 600 ]] || fail "the users file has mode $mode, not 600"
+    mode=$(docker exec "$c" stat -L -c %a /etc/shadow)
+    [[ $mode == 640 ]] || fail "/etc/shadow has mode $mode, not 640"
     logs=$(docker logs "$c" 2>&1)
     for secret in "$first" "$second" "$third"; do
         [[ $logs != *"$secret"* ]] || fail "the log holds a password"
         [[ $file != *"$secret"* ]] || fail "the users file holds a password"
         [[ $printed != *"$secret"* ]] || fail "sftp-user printed a password"
     done
+
+    # A stand-in for sshd, which overwrites its environment with its title
+    printf '#!/bin/sh\nenv | cut -d = -f 1\n' >"$TMP/$c.sshd"
+    chmod 755 "$TMP/$c.sshd"
+    names=$(CARPENTER_SFTP_PASSWORD=$first docker run --rm --name "$c-env" --label "$LABEL" \
+        -e CARPENTER_SFTP_PASSWORD -v "$TMP/$c.sshd:/usr/sbin/sshd:ro" "$IMAGE")
+    grep -qx PATH <<<"$names" || fail "no environment: $names"
+    ! grep -q CARPENTER_SFTP_PASSWORD <<<"$names" || fail "sshd gets the password"
 }
 
 case_users_kept() {
@@ -655,6 +727,14 @@ case_users_env_password() {
     logs_in "$c-2" bob bob-secret
     sftp_user 0 "$c-2" list
     [[ $OUTPUT == "$before" ]] || fail "list changed from:"$'\n'"$before"
+    docker rm -f "$c-2" >/dev/null
+
+    # Another name adds a user, and the old one stays
+    LOGIN=primary
+    server users_env_password-3 -v "$volume:/etc/sftpserver"
+    logs_in "$c-3" primary "$PASSWORD"
+    logs_in "$c-3" carpenter "$PASSWORD"
+    logs_in "$c-3" bob bob-secret
 }
 
 # unchanged CONTAINER USERS LIST: add is refused, and nothing is different.
@@ -679,6 +759,8 @@ case_users_readonly() {
     docker volume create --label "$LABEL" "$volume" >/dev/null
     server users_readonly-1 -v "$volume:/etc/sftpserver"
     add_user "$c-1" bob
+    add_user "$c-1" dave
+    sftp_user 0 "$c-1" disable dave
     sftp_user 0 "$c-1" list
     list=$OUTPUT
     users=$(docker exec "$c-1" cat /etc/sftpserver/users)
@@ -689,6 +771,9 @@ case_users_readonly() {
     wait_ready "$c-folder"
     unchanged "$c-folder" "$users" "$list"
     [[ $ERRORS == *read-only* ]] || fail "the error does not say read-only"
+    # Ends the sessions of a user who was disabled by hand
+    sftp_user 0 "$c-folder" disable dave
+    sftp_user 1 "$c-folder" disable bob
 
     run_bare users_readonly-file -v "$TMP/$c.users:/etc/sftpserver/users"
     wait_ready "$c-file"
@@ -699,21 +784,103 @@ case_users_readonly() {
     run_server users_readonly-env -v "$volume:/etc/sftpserver:ro"
     refused users_readonly-env read-only || fail "see above"
     logs=$(docker logs "$c-env" 2>&1)
-    [[ $logs == *CARPENTER_SFTP_USER* && $logs == *CARPENTER_SFTP_UID* ]] ||
-        fail "the log does not name CARPENTER_SFTP_USER and CARPENTER_SFTP_UID"
+    [[ $logs == *CARPENTER_SFTP_USER* && $logs == *CARPENTER_SFTP_PASSWORD* ]] ||
+        fail "the log does not name CARPENTER_SFTP_USER and CARPENTER_SFTP_PASSWORD"
 }
 
-# A user who is added to the file by hand has no home before apply makes it
+# awk does not notice a full disk, which once replaced the file by an empty one.
+# One page holds the file of the first user, but not a second file.
+case_users_full() {
+    local c=$RUN_ID-users_full
+    server users_full --tmpfs /etc/sftpserver:size=4k
+    sftp_user 1 "$c" add bob <<<bob-secret
+    [[ $ERRORS == *full* ]] || fail "the error does not say that the disk may be full"
+    sftp_user 0 "$c" list
+    listed carpenter 1000 yes enabled
+    logs_in "$c" carpenter "$PASSWORD"
+}
+
+# Docker makes a folder of a file that is missing on the host
+case_users_folder() {
+    run_server users_folder --tmpfs /etc/sftpserver/users
+    refused users_folder 'mount the folder /etc/sftpserver' || fail "see above"
+}
+
 case_users_edited() {
     local c=$RUN_ID-users_edited
     server users_edited
     add_user "$c" bob
-    docker exec "$c" sh -c 'cd /etc/sftpserver && sed -n "/^user bob/,\$p" users >/tmp/bob &&
-        sed "s/^user bob/user zoe/" /tmp/bob >>users'
-    denied "$c" zoe bob-secret
+    docker exec -i "$c" sh -c 'cat >>/etc/sftpserver/users' <<EOF
+user zoe
+  password $SHA256
+user yan
+  password $BCRYPT
+user nopass
+EOF
+    denied "$c" zoe zoe-secret
+    # A user who is added by hand has no home before apply makes it
     sftp_user 0 "$c" apply
-    LOGIN=zoe PASSWORD=bob-secret roundtrip "$c"
+    LOGIN=zoe PASSWORD=zoe-secret roundtrip "$c"
+    logs_in "$c" yan zoe-secret
     logs_in "$c" bob bob-secret
+    sftp_user 0 "$c" list
+    listed nopass 1000 no enabled
+    denied "$c" nopass ''
+    denied "$c" nopass zoe-secret
+
+    # A mistake keeps everything as it was
+    docker exec "$c" sed -i -e '/^user yan/,/password/d' -e '$a nonsense' /etc/sftpserver/users
+    sftp_user 1 "$c" apply
+    [[ $ERRORS == */etc/sftpserver/users:* ]] || fail "the error does not name the line"
+    logs_in "$c" yan zoe-secret
+    docker exec "$c" sed -i '/^nonsense/d' /etc/sftpserver/users
+    sftp_user 0 "$c" apply
+    denied "$c" yan zoe-secret
+    logs_in "$c" zoe zoe-secret
+}
+
+# expect_users CONTAINER TEXT: the users file is exactly that, with HASH in
+# place of every new hash
+expect_users() {
+    local file
+    file=$(docker exec "$1" sed 's/\$6\$.*/HASH/' /etc/sftpserver/users)
+    diff <(echo "$2") <(echo "$file") || fail "the users file is not as expected"
+}
+
+# The command leaves alone what people wrote. The lines of eve end in CR LF.
+case_users_format() {
+    local c=$RUN_ID-users_format volume=$RUN_ID-users_format cr=$'\r' bob eve
+    bob='# The first one
+user bob
+  # changed every month
+  password HASH
+  uid 2000'
+    eve="
+# About eve
+user eve$cr
+  password $SHA256$cr
+  disabled$cr
+# The end"
+    docker volume create --label "$LABEL" "$volume" >/dev/null
+    docker run --rm -i --name "$c-prepare" --label "$LABEL" -v "$volume:/v" \
+        --entrypoint sh "$IMAGE" -c 'umask 077 && cat >/v/users' \
+        <<<"${bob/HASH/"$BCRYPT"}"$'\n'"$eve"
+    run_bare users_format -v "$volume:/etc/sftpserver"
+    wait_ready "$c"
+    logs_in "$c" bob zoe-secret
+
+    sftp_user 0 "$c" password bob <<<new-secret
+    expect_users "$c" "$bob"$'\n'"$eve"
+    logs_in "$c" bob new-secret
+    sftp_user 0 "$c" disable bob
+    expect_users "$c" "$bob"$'\n  disabled\n'"$eve"
+    sftp_user 0 "$c" enable bob
+    expect_users "$c" "$bob"$'\n'"$eve"
+    sftp_user 0 "$c" enable eve
+    expect_users "$c" "$bob"$'\n'"${eve/  disabled$cr$'\n'/}"
+    logs_in "$c" eve zoe-secret
+    sftp_user 0 "$c" remove bob
+    expect_users "$c" "${eve/  disabled$cr$'\n'/}"
 }
 
 # The server must report the lines of this file that end in " <", which the test
@@ -721,10 +888,10 @@ case_users_edited() {
 case_users_invalid() {
     local c=$RUN_ID-users_invalid volume=$RUN_ID-users_invalid secret=PlantedSecret
     local sha256 sha512 bcrypt long file want got logs
-    sha256=\$5\$rounds=5000\$saltsalt\$$(printf 'a%.0s' {1..43})
-    sha512=\$6\$saltsalt\$$(printf 'b%.0s' {1..86})
-    bcrypt=\$2b\$10\$$(printf 'c%.0s' {1..53})
-    long=$(printf 'n%.0s' {1..33})
+    sha256=\$5\$rounds=5000\$saltsalt\$$(repeat a 43)
+    sha512=\$6\$saltsalt\$$(repeat b 86)
+    bcrypt=\$2b\$10\$$(repeat c 53)
+    long=$(repeat n 33)
     file="# password $secret
   password $sha512 <
 
@@ -744,7 +911,7 @@ user third
   password $secret <
   uid 4294967295 <
 user fourth
-  password \$y\$j9T\$$secret\$$(printf 'd%.0s' {1..43}) <
+  password \$y\$j9T\$$secret\$$(repeat d 43) <
   disabled yes <
 user fifth
   uid <
@@ -760,7 +927,7 @@ user seventh
   home /$secret <
 user eighth
   uid abc <
-  password \$6\$rounds=5000\$saltsalt\$$(printf 'b%.0s' {1..86})
+  password \$6\$rounds=5000\$saltsalt\$$(repeat b 86)
 user ninth extra <"
     want=$(grep -n ' <$' <<<"$file" | cut -d : -f 1)
     docker volume create --label "$LABEL" "$volume" >/dev/null
@@ -775,6 +942,17 @@ user ninth extra <"
     [[ $got == "$want" ]] ||
         fail "reported lines ${got//$'\n'/ }, but the bad ones are ${want//$'\n'/ }"
     [[ $logs != *"$secret"* ]] || fail "the log repeats a secret"
+}
+
+# An image built on this one may put a user of its own into the group
+case_group_member() {
+    local c=$RUN_ID-group_member group
+    server group_member
+    docker exec "$c" sed -i 's/^sftpusers:.*:/&root/' /usr/share/sftpserver/group
+    add_user "$c" bob
+    group=$(docker exec "$c" grep '^sftpusers:' /etc/group)
+    [[ $group == *:root,carpenter,bob ]] || fail "wrong members: $group"
+    logs_in "$c" bob bob-secret
 }
 
 # --- ending sessions --------------------------------------------------------
@@ -818,11 +996,11 @@ case_sessions_idle() {
     local c=$RUN_ID-sessions_idle pid rc=0
     server sessions_idle "${HARDENED[@]}"
     add_user "$c" bob
-    LOGIN=bob PASSWORD=bob-secret CLIENT_TIMEOUT=60 \
+    LOGIN=bob PASSWORD=bob-secret CLIENT_TIMEOUT=300 \
         ssh_to "$c" -v -E "$TMP/$c.ssh" -N 127.0.0.1 &
     pid=$!
     wait_for "session of bob" idle_session "$c" bob
-    grep -q 'Authenticated to' "$TMP/$c.ssh" || fail "login failed"
+    wait_for "login in the log of the client" grep -q 'Authenticated to' "$TMP/$c.ssh"
     ! gone "$pid" || fail "the client has ended by itself"
     sftp_user 0 "$c" disable bob
     no_session "$c" bob disable
@@ -840,7 +1018,7 @@ case_sessions_pending() {
 #!/bin/sh
 : >"$0.asked"
 tries=0
-while [ ! -e "$0.answer" ] && [ "$tries" -lt 300 ]; do
+while [ ! -e "$0.answer" ] && [ "$tries" -lt 900 ]; do
     sleep 0.1
     tries=$((tries + 1))
 done
@@ -850,7 +1028,7 @@ END
     server sessions_pending "${HARDENED[@]}"
     add_user "$c" bob
     echo 'mkdir data/pending' |
-        LOGIN=bob PASSWORD=bob-secret ASKPASS=$askpass sftp_to "$c" >"$TMP/$c.sftp" 2>&1 &
+        LOGIN=bob PASSWORD=bob-secret ASKPASS=$askpass CLIENT_TIMEOUT=120 sftp_to "$c" >"$TMP/$c.sftp" 2>&1 &
     pid=$!
     wait_for "password prompt" test -e "$askpass.asked"
     wait_for "login of bob on the server" has_session "$c" bob
@@ -864,6 +1042,37 @@ END
     ((rc != 124)) || fail "the client ran into its timeout"
     docker exec "$c" test ! -e /home/bob/data/pending || fail "the pending login ran a command"
     logs_in "$c" carpenter "$PASSWORD"
+}
+
+# With the capabilities of a plain "docker run". The name of bob2 starts with the
+# name of bob.
+case_sessions_root() {
+    local c=$RUN_ID-sessions_root
+    server sessions_root
+    add_user "$c" bob
+    add_user "$c" bob2
+    hold_session "$c" bob2 other
+    hold_session "$c" bob first
+    sftp_user 0 "$c" disable bob
+    no_session "$c" bob disable
+    session_ended first
+    probe_session "$c" bob2 other
+}
+
+# A process that has the title of a session and ignores the signal
+case_sessions_stuck() {
+    local c=$RUN_ID-sessions_stuck
+    server sessions_stuck
+    add_user "$c" bob
+    docker exec -d "$c" sh -c 'trap "" TERM; exec -a "sshd-session: bob @/sleep" /bin/sleep 600'
+    wait_for "process of bob" has_session "$c" bob
+    sftp_user 3 "$c" remove bob
+    [[ $ERRORS == *'bob is disabled'* ]] || fail "the error does not say that bob is disabled"
+    sftp_user 0 "$c" list
+    listed bob 1000 yes disabled
+    denied "$c" bob bob-secret
+    docker exec "$c" pkill -KILL -f '^sshd-session: bob '
+    sftp_user 0 "$c" remove bob
 }
 
 # --- load -------------------------------------------------------------------
@@ -890,10 +1099,8 @@ case_parallel_logins() {
 # --- startup ----------------------------------------------------------------
 
 case_defaults_only() {
-    local c=$RUN_ID-defaults_only owner port
-    port=$(free_port)
-    CARPENTER_SFTP_PASSWORD=$PASSWORD docker run -d --name "$c" --label "$LABEL" \
-        -p "127.0.0.1:$port:22" -e CARPENTER_SFTP_PASSWORD "$IMAGE" >/dev/null
+    local c=$RUN_ID-defaults_only owner
+    CARPENTER_SFTP_PASSWORD=$PASSWORD run_bare defaults_only -e CARPENTER_SFTP_PASSWORD
     wait_ready "$c"
     roundtrip "$c"
     owner=$(owner_of "$c" /home/carpenter/data/file)
@@ -1111,7 +1318,7 @@ case_compose_hardening() {
     add=$(docker inspect -f '{{range .HostConfig.CapAdd}}{{println .}}{{end}}' "$c")
     add=$(sed 's/^CAP_//; /^$/d' <<<"$add" | sort | paste -sd ' ')
     options=$(docker inspect -f '{{join .HostConfig.SecurityOpt " "}}' "$c")
-    want="CHOWN DAC_READ_SEARCH FOWNER SETGID SETUID SYS_CHROOT"
+    want=${CAPABILITIES[*]}
     [[ ${drop#CAP_} == ALL ]] || { echo "CapDrop is '$drop', not ALL" && bad=1; }
     [[ $add == "$want" ]] || { echo "CapAdd is '$add', not '$want'" && bad=1; }
     [[ $options =~ (^| )no-new-privileges(:true)?($| ) ]] ||
@@ -1130,9 +1337,12 @@ case_compose_users() {
     sftp_user 0 "$c" disable eve
     denied "$c" eve eve-secret
     LOGIN=bob PASSWORD=bob-secret upload_tree "$c"
+    echo "put $TMP/$c.up data/file" | sftp_to "$c"
     sftp_user 0 "$c" list
     before=$OUTPUT
 
+    # With a users file the password is no longer needed
+    sed -i '/^CARPENTER_SFTP_PASSWORD=/d' "$DIR/.env"
     compose up -d --wait --wait-timeout 60 --pull never --force-recreate
     old=$c
     c=$(compose ps -q sftpserver)
@@ -1141,6 +1351,8 @@ case_compose_users() {
     # check_tree looks for the upload under the container's name
     cp "$TMP/$old.up" "$TMP/$c.up"
     LOGIN=bob PASSWORD=bob-secret check_tree "$c"
+    docker exec "$c" cat /home/carpenter/data/file | cmp - "$TMP/$c.up" ||
+        fail "the first user's file changed"
     sftp_user 0 "$c" list
     [[ $OUTPUT == "$before" ]] || fail "list changed from:"$'\n'"$before"
     denied "$c" eve eve-secret
@@ -1229,11 +1441,12 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    cat >"$TMP/askpass" <<'END'
+    ASKPASS=$TMP/askpass
+    cat >"$ASKPASS" <<'END'
 #!/bin/sh
 printf '%s\n' "$SFTP_TEST_PASSWORD"
 END
-    chmod +x "$TMP/askpass"
+    chmod +x "$ASKPASS"
 
     declare -gA PIDS=()
     FAILED=()

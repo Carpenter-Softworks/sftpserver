@@ -12,22 +12,39 @@ refuse() {
     exit 1
 }
 
+# sshd must not pass the variable on to the processes that talk to clients, and
+# sftp-user refuses to change the password of its user while it is set
+password=${CARPENTER_SFTP_PASSWORD-}
+unset CARPENTER_SFTP_PASSWORD
+
 # The variables own their user: every start writes its password
-if [ -n "${CARPENTER_SFTP_PASSWORD-}" ]; then
+if [ -n "$password" ]; then
     table=$(sftp-user list)
     case $table in
     *"$newline$user "*) verb=password ;;
     *) verb=add ;;
     esac
-    # printf is a builtin, so the password is in no argument list. sftp-user must
-    # not see the variable: it refuses to change the password of its user.
-    printf '%s' "$CARPENTER_SFTP_PASSWORD" | env -u CARPENTER_SFTP_PASSWORD sftp-user "$verb" "$user" ||
-        refuse "Could not set up CARPENTER_SFTP_USER '$user' with CARPENTER_SFTP_UID ${CARPENTER_SFTP_UID:-1000}"
+    # printf is a builtin, so the password is in no argument list
+    printf '%s' "$password" | sftp-user "$verb" "$user" ||
+        refuse "Could not set up CARPENTER_SFTP_USER '$user' with CARPENTER_SFTP_PASSWORD"
 elif [ ! -f "$users" ]; then
     refuse "Set CARPENTER_SFTP_PASSWORD, or mount a users file at $users"
 fi
 
 sftp-user apply
+table=$(sftp-user list)
+
+# A mounted volume can hold files of other owners. This is the only time to
+# change that: a user who is logged in could swap a folder for a link while root
+# walks through it. -h changes a symlink itself and not its target. A failure is
+# only reported, or a user could keep the server from starting, such as with a
+# path that is too long.
+gid=${CARPENTER_SFTP_GID:-1000}
+printf '%s\n' "$table" | sed 1d | while read -r name uid _; do
+    data=/home/$name/data
+    find "$data" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>/dev/null ||
+        echo "Some files in $data could not be given to $uid:$gid" >&2
+done
 
 # Generate missing host keys; mount a volume here to keep them across containers
 mkdir -p /etc/ssh/keys
@@ -36,6 +53,5 @@ for type in rsa ecdsa ed25519; do
     [ -f "$key" ] || ssh-keygen -q -t "$type" -N '' -f "$key"
 done
 
-table=$(sftp-user list)
-echo "Starting sshd for:$(printf '%s\n' "$table" | awk 'NR > 1 { printf " %s", $1 }')"
+echo "Starting sshd for:$(printf '%s\n' "$table" | awk '$4 == "enabled" { printf " %s", $1 }')"
 exec /usr/sbin/sshd -D -e
