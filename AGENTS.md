@@ -12,6 +12,8 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 
 - `bash/entrypoint.sh`: creates the user at startup and starts sshd. It runs
   under BusyBox `sh`, so it is POSIX shell, not bash.
+- `docker/sshd_config`: the server's configuration. Nothing changes it at
+  startup.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
   `.dockerignore` excludes every file it does not name.
 - `deploy/`: the Compose file for users, with its example settings.

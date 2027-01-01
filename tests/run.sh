@@ -8,7 +8,7 @@ IMAGE=${IMAGE:-ghcr.io/carpenter-softworks/sftpserver:dev}
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RUN_ID=sftptest-$$-$RANDOM
 LABEL=sftpserver.test=$RUN_ID
-SSH_OPTS=(-F /dev/null -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no
+SSH_OPTS=(-F /dev/null -o StrictHostKeyChecking=yes
     -o PubkeyAuthentication=no -o PreferredAuthentications=password
     -o NumberOfPasswordPrompts=1 -o ConnectTimeout=20)
 # A case runs in its own subshell, so it may change these for itself
@@ -19,9 +19,10 @@ CLIENT_TIMEOUT=30
 # Timing and load sensitive cases run alone, after the parallel batch
 SERIAL=(parallel_logins healthy_fast)
 CASES=(login_ok login_wrong login_special no_shell no_forward_local
-    no_forward_tcp no_forward_unix files_roundtrip root_readonly ownership
-    defaults_only password_required refused_users uid_in_use restart host_keys
-    quiet_log log_no_config log_no_password compose_data compose_hardening
+    no_forward_tcp no_forward_unix files_roundtrip image_group root_readonly
+    ownership defaults_only password_required refused_users uid_in_use restart
+    host_keys quiet_log log_no_config log_no_password compose_data
+    compose_hardening
     "${SERIAL[@]}")
 
 # --- helpers ----------------------------------------------------------------
@@ -32,12 +33,25 @@ fail() {
     exit 1
 }
 
+# Prints a random port that is free, and reserves it within this run. With ports
+# that Docker picks (127.0.0.1::22), Docker Desktop never connects some of the
+# containers when many start at once.
+free_port() {
+    local port
+    while port=$((20000 + RANDOM % 10000)); do
+        mkdir "$TMP/port.$port" 2>/dev/null || continue
+        (: <>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break
+    done
+    echo "$port"
+}
+
 # Starts a server called $1 with the usual settings; later arguments win
 run_server() {
-    local name=$RUN_ID-$1
+    local name=$RUN_ID-$1 port
+    port=$(free_port)
     shift
     CARPENTER_SFTP_PASSWORD=$PASSWORD docker run -d --name "$name" --label "$LABEL" \
-        -p 127.0.0.1::22 -e CARPENTER_SFTP_PASSWORD -e CARPENTER_SFTP_USER="$LOGIN" \
+        -p "127.0.0.1:$port:22" -e CARPENTER_SFTP_PASSWORD -e CARPENTER_SFTP_USER="$LOGIN" \
         -e CARPENTER_SFTP_UID=1000 -e CARPENTER_SFTP_GID=1000 "$@" "$IMAGE" >/dev/null
 }
 
@@ -73,6 +87,26 @@ wait_ready() {
         docker logs "$1"
         fail "$1 exited during startup"
     }
+    wait_reachable "$1"
+}
+
+# After a restart under load, Docker Desktop forwards the port late, or for a
+# moment to another container. So wait until this server's own host key answers.
+wait_reachable() {
+    local key port answer deadline=$((SECONDS + 60))
+    key=$(docker exec "$1" cut -d ' ' -f 1,2 /etc/ssh/keys/ssh_host_ed25519_key.pub)
+    while ((SECONDS < deadline)); do
+        port=$(port_of "$1") || true
+        answer=$(timeout 10 ssh-keyscan -T 5 -t ed25519 -p "$port" 127.0.0.1 2>&1) || true
+        if [[ $answer == *"$key"* ]]; then
+            # Clients accept this key only, so no case can test another server
+            echo "[127.0.0.1]:$port $key" >>"$TMP/known_hosts"
+            return
+        fi
+        echo "port $port does not lead to $1 yet: $answer"
+        sleep 0.2
+    done
+    fail "$1 is not reachable on port $port after 60 s"
 }
 
 wait_healthy() {
@@ -95,14 +129,15 @@ port_of() {
 # An OpenSSH client that gets the password from askpass and cannot hang
 client() {
     SFTP_TEST_PASSWORD=$PASSWORD SSH_ASKPASS=$TMP/askpass SSH_ASKPASS_REQUIRE=force \
-        timeout --foreground -k 5 "$CLIENT_TIMEOUT" "$@"
+        timeout --foreground -k 5 "$CLIENT_TIMEOUT" \
+        "$1" -o UserKnownHostsFile="$TMP/known_hosts" "${SSH_OPTS[@]}" "${@:2}"
 }
 
 # sftp_to CONTAINER, batch on stdin. BatchMode=no must precede -b for askpass.
 sftp_to() {
     local port
     port=$(port_of "$1")
-    client sftp "${SSH_OPTS[@]}" -o BatchMode=no -b - -P "$port" "$LOGIN@127.0.0.1"
+    client sftp -o BatchMode=no -b - -P "$port" "$LOGIN@127.0.0.1"
 }
 
 # ssh_to CONTAINER [OPTION...] 127.0.0.1 [COMMAND]
@@ -110,7 +145,7 @@ ssh_to() {
     local port
     port=$(port_of "$1")
     shift
-    client ssh "${SSH_OPTS[@]}" -p "$port" -l "$LOGIN" "$@"
+    client ssh -p "$port" -l "$LOGIN" "$@"
 }
 
 owner_of() {
@@ -207,6 +242,15 @@ case_files_roundtrip() {
     [[ $owner == 4242:4343 ]] || fail "the upload belongs to $owner, not 4242:4343"
 }
 
+# GID 100 is the group "users" of the image
+case_image_group() {
+    local c=$RUN_ID-image_group owner
+    server image_group -e CARPENTER_SFTP_GID=100
+    roundtrip "$c"
+    owner=$(owner_of "$c" "/home/$LOGIN/data/file")
+    [[ $owner == 1000:100 ]] || fail "the upload belongs to $owner, not 1000:100"
+}
+
 case_root_readonly() {
     local c=$RUN_ID-root_readonly command out rc
     server root_readonly
@@ -267,9 +311,10 @@ case_parallel_logins() {
 # --- startup ----------------------------------------------------------------
 
 case_defaults_only() {
-    local c=$RUN_ID-defaults_only owner
+    local c=$RUN_ID-defaults_only owner port
+    port=$(free_port)
     CARPENTER_SFTP_PASSWORD=$PASSWORD docker run -d --name "$c" --label "$LABEL" \
-        -p 127.0.0.1::22 -e CARPENTER_SFTP_PASSWORD "$IMAGE" >/dev/null
+        -p "127.0.0.1:$port:22" -e CARPENTER_SFTP_PASSWORD "$IMAGE" >/dev/null
     wait_ready "$c"
     roundtrip "$c"
     owner=$(owner_of "$c" /home/carpenter/data/file)
@@ -333,11 +378,21 @@ chmod 700 data/private
 EOF
 }
 
+# Runs after a restart. Docker Desktop cuts live connections while it sets up the
+# port again: both ends log that the other one closed. So a lost connection is
+# tried again, with a note that also shows for a passing run.
 check_tree() {
-    sftp_to "$1" <<EOF
+    local try=1
+    until sftp_to "$1" <<EOF
 get data/file $TMP/$1.file
 get data/private/file $TMP/$1.private
 EOF
+    do
+        ((try < 5)) || fail "$try downloads failed"
+        echo "note: download $try after the restart of ${1#"$RUN_ID"-} failed, trying again" >&3
+        try=$((try + 1))
+        sleep 1
+    done
     cmp "$TMP/$1.up" "$TMP/$1.file" || fail "data/file changed"
     cmp "$TMP/$1.up" "$TMP/$1.private" || fail "data/private/file changed"
 }
@@ -355,7 +410,7 @@ case_restart() {
 fingerprints() {
     local port keys
     port=$(port_of "$1")
-    keys=$(timeout --foreground 30 ssh-keyscan -T 10 -p "$port" 127.0.0.1 2>/dev/null)
+    keys=$(timeout --foreground 30 ssh-keyscan -T 10 -p "$port" 127.0.0.1)
     ssh-keygen -lf - <<<"$keys" | awk '{ print $NF, $2 }' | sort
 }
 
@@ -397,7 +452,7 @@ case_healthy_fast() {
 
 case_quiet_log() {
     local c=$RUN_ID-quiet_log logs lines
-    server quiet_log
+    run_server quiet_log
     wait_healthy "$c"
     sleep 2
     logs=$(docker logs "$c" 2>&1)
@@ -432,18 +487,19 @@ compose_project() {
     cp "$ROOT/deploy/compose.yml" "$DIR/compose.yml"
     cp "$ROOT/deploy/.env.example" "$DIR/.env"
     # Only the port differs: 2222 may be taken
-    cat >"$DIR/override.yml" <<'EOF'
+    local port images
+    port=$(free_port)
+    cat >"$DIR/override.yml" <<EOF
 services:
   sftpserver:
     ports: !override
-      - 127.0.0.1::22
+      - 127.0.0.1:$port:22
 EOF
     # The caller's environment would win over .env
     unset VERSION TZ "${!CARPENTER_@}" "${!COMPOSE_@}"
     export VERSION=${IMAGE##*:}
     # Recorded before anything exists, so that cleanup finds it
     echo "$PROJECT" >>"$TMP/projects"
-    local images
     images=$(compose config --images)
     [[ $images == "$IMAGE" ]] || fail "Compose would run $images, not $IMAGE"
     # The example's password
@@ -457,9 +513,10 @@ compose() {
 
 case_compose_data() {
     local c
-    compose_project data
+    compose_project compose_data
     compose up -d --wait --wait-timeout 60 --pull never
     c=$(compose ps -q sftpserver)
+    wait_ready "$c"
     upload_tree "$c"
     compose restart sftpserver
     wait_ready "$c"
@@ -468,7 +525,7 @@ case_compose_data() {
 
 case_compose_hardening() {
     local c drop add options want bad=0
-    compose_project hardening
+    compose_project compose_hardening
     compose create --pull never
     c=$(compose ps -aq sftpserver)
     drop=$(docker inspect -f '{{join .HostConfig.CapDrop " "}}' "$c")
@@ -528,12 +585,17 @@ start_case() {
 
 # A case passes only if it ran to its end
 finish_case() {
-    local rc=0
+    local rc=0 container
     wait "${PIDS[$1]}" || rc=$?
     if ((rc == 0)) && [[ -e $TMP/$1.passed ]]; then
         echo "ok $1"
     else
         echo "FAIL $1"
+        # The server's side, as far as the case named its containers after itself
+        for container in $(docker ps -aq --filter "name=$RUN_ID-$1"); do
+            echo "--- last lines of container $container"
+            docker logs --timestamps --tail 20 "$container"
+        done >>"$TMP/$1.log" 2>&1
         sed 's/^/    /' "$TMP/$1.log"
         FAILED+=("$1")
     fi

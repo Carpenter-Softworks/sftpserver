@@ -10,9 +10,11 @@ LABEL org.opencontainers.image.title="sftpserver" \
 # pinned: Alpine removes old ones, so a pin would break later builds.
 # hadolint ignore=DL3018
 RUN apk upgrade --no-cache && \
-    apk add --no-cache openssh-server tzdata
+    apk add --no-cache openssh-server tzdata && \
+    addgroup -S sftpusers
 
 COPY --chmod=755 bash/entrypoint.sh /entrypoint.sh
+COPY --chmod=644 docker/sshd_config /etc/ssh/sshd_config
 
 EXPOSE 22
 
