@@ -61,3 +61,32 @@ Rejected for the name:
 Consequences: each version releases two images, and both are tested and scanned.
 Before the GUI is built, 3.0.0 measures the JVM against a native build, and
 confirms that a GUI of our own still beats pointing users to an existing server.
+
+## ADR-3: One file holds the users, and the variables own the first one
+
+**Status:** Proposed
+**Date:** 2027-01-01
+
+Context: 2.0.0 keeps its users in one file on a volume, which a command changes
+at runtime. The variables of 1.0.0 create the first user, and people change that
+password by editing `.env` and starting the container again. So the file and the
+variables can disagree.
+
+Decision: while `CARPENTER_SFTP_PASSWORD` is set, every start writes it to the
+file for `CARPENTER_SFTP_USER`, and the command refuses to change that password
+or to remove that user. Without the variable, the file alone counts.
+`CARPENTER_SFTP_UID` and `CARPENTER_SFTP_GID` are settings of the whole server
+and not part of the file, where a user may have an ID of their own.
+
+Rejected:
+
+- **The variables only create the user.** A password changed in `.env` would not
+  apply, and the old one would stay valid. Only the log could say so.
+- **The last change wins.** It needs a record of the last applied variable, and
+  setting the variable back to an earlier value would do nothing.
+- **The user ID of the variable is copied into the file.** Changing the variable
+  would then no longer reach the users that exist already.
+
+Consequences: whoever causes a conflict sees the error on their own terminal. A
+program that manages the users, such as the GUI of 3.0.0, cannot manage the user
+of the variables until the password variable is gone.

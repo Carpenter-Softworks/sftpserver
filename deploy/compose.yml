@@ -26,9 +26,13 @@ services:
     ports:
       - 127.0.0.1:2222:22
     volumes:
+      - sftp-users:/etc/sftpserver
+      - sftp-homes:/home
       - sftp-data:/home/${CARPENTER_SFTP_USER:-carpenter}/data
       - sftp-host-keys:/etc/ssh/keys
 
 volumes:
+  sftp-users:
+  sftp-homes:
   sftp-data:
   sftp-host-keys:

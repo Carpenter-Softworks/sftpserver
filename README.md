@@ -1,7 +1,7 @@
 # Carpenter SFTP Server
 
 A small SFTP server in a container, for integration tests. It runs OpenSSH on
-Alpine Linux with one password-authenticated user, who is confined to their own
+Alpine Linux. Every user logs in with a password, is confined to their own
 directory and has no shell access.
 
 > **For testing only.** Failed logins are not rate-limited, so that tests with
@@ -37,13 +37,85 @@ data](#stored-data).
 
 | Variable                  | Default        | Description                       |
 | ------------------------- | -------------- | --------------------------------- |
-| `CARPENTER_SFTP_PASSWORD` | none, required | Login password                    |
-| `CARPENTER_SFTP_USER`     | `carpenter`    | Login username                    |
+| `CARPENTER_SFTP_PASSWORD` | none           | Password of the first user        |
+| `CARPENTER_SFTP_USER`     | `carpenter`    | Name of the first user            |
 | `CARPENTER_SFTP_UID`      | `1000`         | User ID that owns uploaded files  |
 | `CARPENTER_SFTP_GID`      | `1000`         | Group ID that owns uploaded files |
 | `TZ`                      | `UTC`          | Timezone, such as `Europe/Berlin` |
 
-The image's own users, such as `root`, and their user IDs are refused.
+The password is required unless there is a [users file](#the-users-file). The
+image's own users, such as `root`, and their user IDs are refused.
+
+## Users
+
+The variables create the first user. `sftp-user` manages more of them while the
+server runs, and needs no restart:
+
+```bash
+echo 'changeit' | docker exec -i sftpserver sftp-user add alice
+docker exec sftpserver sftp-user list
+```
+
+| Command                                | Effect                                                        |
+| -------------------------------------- | ------------------------------------------------------------- |
+| `sftp-user list`                       | Lists the users                                               |
+| `sftp-user add NAME [--uid N]`         | Adds a user                                                   |
+| `sftp-user password NAME`              | Changes the password from the next login on                   |
+| `sftp-user disable NAME`               | Refuses logins and ends open sessions, but keeps the password |
+| `sftp-user enable NAME`                | Allows logins again                                           |
+| `sftp-user remove NAME`                | Removes the user and ends open sessions, but keeps the files  |
+| `sftp-user apply`                      | Applies your own changes to the [users file](#the-users-file) |
+
+`add` and `password` read the password from standard input, so `docker exec`
+needs `-i`. With `-it` they ask for it.
+
+Each user has a home of their own, `/home/<user>`. All uploads belong to
+`CARPENTER_SFTP_UID`, except those of a user with a `--uid`.
+
+The exit status is `0` when the change is done, `1` when it was refused and
+nothing changed, `2` for a wrong call, and `3` when the change is saved but a
+session could not be ended.
+
+While `CARPENTER_SFTP_PASSWORD` is set, every start gives that password to
+`CARPENTER_SFTP_USER`. So `sftp-user` refuses to change it or to remove that
+user, but can disable them. Change the variable instead, or unset it once the
+[users file](#the-users-file) is on a volume. If you change
+`CARPENTER_SFTP_USER`, the new user is added and the old one stays until you
+remove it.
+
+### The users file
+
+`sftp-user` keeps the users in `/etc/sftpserver/users`. To keep them when the
+container is replaced, mount a volume at `/etc/sftpserver`, and one at `/home`
+for their files. The [Compose](#compose) file does both.
+
+You can also write the file yourself. It then replaces the variables of the
+first user:
+
+```text
+# Blank and comment lines above a user belong to that user
+user alice
+  password $6$...
+
+user backup
+  uid 2000
+  password $6$...
+  disabled
+```
+
+- **The password is a hash:** sha512 (`$6$`), sha256 (`$5$`) or bcrypt
+  (`$2b$`). `openssl passwd -6` asks for a password and prints one. yescrypt
+  (`$y$`), the default of Debian and others, does not work on Alpine.
+- **After a change of your own,** run `sftp-user apply` or restart the
+  container. It names the lines with mistakes, and a start fails on them. It
+  does not end open sessions.
+- **Mount the folder, not the file,** or `sftp-user` cannot change it. A folder
+  of the host must belong to `root`.
+- **Mounted read-only,** the file works too, and `sftp-user` refuses every
+  change. Leave `CARPENTER_SFTP_PASSWORD` unset then, or the server does not
+  start.
+- **Do not let two containers change the same file.** They do not wait for each
+  other.
 
 ## In tests
 
@@ -123,14 +195,17 @@ machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 
 | Volume           | Path in the container | Contents                                |
 | ---------------- | --------------------- | --------------------------------------- |
-| `sftp-data`      | `/home/<user>/data`   | Uploaded files                          |
+| `sftp-data`      | `/home/<user>/data`   | Uploaded files of the first user        |
+| `sftp-homes`     | `/home`               | Uploaded files of all other users       |
+| `sftp-users`     | `/etc/sftpserver`     | The [users file](#the-users-file)       |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
-At every start, everything in `data` is given to the configured user and group
-ID. Keep that in mind when you mount a folder of the host there.
+At every start, everything in a user's `data` is given to that user's ID and the
+configured group ID. Keep that in mind when you mount a folder of the host
+there.
 
-Both volumes survive restarts and upgrades. To start over with no files and new
-host keys:
+The volumes survive restarts and upgrades. To start over with no files, no added
+users and new host keys:
 
 ```bash
 docker compose -f deploy/compose.yml down -v
@@ -162,7 +237,10 @@ use:
 
 - the environment variables and their defaults
 - port 22 in the container
-- the volume paths `/home/<user>/data` and `/etc/ssh/keys`
+- the volume paths `/home`, `/home/<user>/data`, `/etc/sftpserver` and
+  `/etc/ssh/keys`
+- the format of the users file
+- the calls of `sftp-user`, their exit status and the columns of `list`
 - what the image tags mean
 
 Everything else can change in any version, such as the versions of Alpine and
@@ -170,9 +248,8 @@ OpenSSH, the algorithms they offer, and the text of the log.
 
 ## Limits
 
-- A read-only root filesystem (`docker run --read-only`) is not supported: the
-  user is created at startup, which writes to `/etc`.
-- There is one user, with a password. Public keys are not supported.
+- A read-only root filesystem (`docker run --read-only`) is not supported.
+- Users log in with a password. Public keys are not supported.
 - The health check only confirms that sshd listens, not that a login works.
 
 ## Troubleshooting

@@ -10,8 +10,11 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 
 ## Layout
 
-- `bash/entrypoint.sh`: creates the user at startup and starts sshd. It runs
-  under BusyBox `sh`, so it is POSIX shell, not bash.
+- `bash/entrypoint.sh`: creates the first user at startup and starts sshd. It
+  runs under BusyBox `sh`, so it is POSIX shell, not bash.
+- `bash/sftp-user.sh`: the command `sftp-user`, which manages the users. It
+  alone reads and writes `/etc/sftpserver/users`, and generates `passwd`,
+  `shadow` and `group` in `/run/sftpserver` from it. POSIX shell too.
 - `docker/sshd_config`: the server's configuration. Nothing changes it at
   startup.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
