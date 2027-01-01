@@ -48,9 +48,11 @@ All notable changes for users of the image are documented here. Versions follow
 - `deploy/compose.yml` gives the container `DAC_OVERRIDE` in place of
   `DAC_READ_SEARCH`, which can lead out of a container. Change that in a copy of
   your own too. The old one keeps working.
-- sshd accepts public keys. A client whose SSH agent holds many of them can fail
-  with "Too many authentication failures" before it asks for the password. Turn
-  them off in the client with `-o PubkeyAuthentication=no`.
+- sshd accepts public keys. In production mode, a client whose SSH agent holds
+  many of them can fail with "Too many authentication failures" before it asks
+  for the password. Turn them off in the client with
+  `-o PubkeyAuthentication=no`.
+- In test mode, a connection ends after 100 wrong passwords instead of 6.
 - Files that cannot be given to their user at the start are reported in the log.
   They no longer keep the server from starting.
 - `/etc/passwd`, `/etc/shadow` and `/etc/group` are symlinks to generated files.
