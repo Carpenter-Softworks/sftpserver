@@ -145,7 +145,7 @@ listens. Wait for that instead of sleeping.
 
 ### Several users and keys
 
-Write the users into a file, such as `sftp-users`. This one works as it is. Bob
+Write the users into a file, such as `test-users`. This one works as it is. Bob
 sees the files of alice, but can only download them:
 
 ```text
@@ -161,11 +161,19 @@ user bob
 ```
 
 For a login with a key, create one for the tests and add a user with its public
-half:
+half. Run this only once, because a second carol keeps the server from starting:
 
 ```bash
 ssh-keygen -q -t ed25519 -N '' -f test-key
-printf '\nuser carol\n  key %s\n' "$(cat test-key.pub)" >> sftp-users
+printf '\nuser carol\n  key %s\n' "$(cat test-key.pub)" >> test-users
+```
+
+If the server of the [quick start](#quick-start) still runs, remove it, and
+forget its host key:
+
+```bash
+docker rm -f sftpserver
+ssh-keygen -R '[localhost]:2222'
 ```
 
 Then mount the file, in place of the password variable:
@@ -173,20 +181,21 @@ Then mount the file, in place of the password variable:
 ```bash
 docker run -d --name sftpserver \
   -p 127.0.0.1:2222:22 \
-  -v "$PWD/sftp-users:/etc/sftpserver/users:ro" \
+  --mount type=bind,src="$PWD/test-users",dst=/etc/sftpserver/users,readonly \
   ghcr.io/carpenter-softworks/sftpserver:2
 ```
 
 Alice and bob log in with their passwords, and carol with the key:
 
 ```bash
-sftp -i test-key -P 2222 carol@localhost
+sftp -i test-key -o IdentitiesOnly=yes -P 2222 carol@localhost
 ```
 
-`openssl passwd -6` makes a hash of another password. [The users
-file](#the-users-file) describes all settings. To add users while the server
-runs, use [`sftp-user`](#users) in place of the mounted file, which it cannot
-change.
+Restart the container after a change to the file. [The users
+file](#the-users-file) explains all settings, and how to hash other passwords.
+
+Without a file, [`sftp-user`](#users) can add users and keys to the server of
+the quick start while it runs.
 
 ### GitHub Actions
 
@@ -209,7 +218,7 @@ jobs:
 
 It starts before the checkout, so it cannot mount a [users
 file](#several-users-and-keys) from your repository. Load the file in a step
-after the checkout. [`sftp-user`](#users) can add more users there:
+after the checkout. Commit it without carol and her key, which the step creates:
 
 ```yaml
     steps:
@@ -218,11 +227,11 @@ after the checkout. [`sftp-user`](#users) can add more users there:
         env:
           SFTP: ${{ job.services.sftp.id }}
         run: |
-          docker exec -i "$SFTP" sh -c 'cat > /etc/sftpserver/users' < sftp-users
+          docker exec -i "$SFTP" sh -c 'cat > /etc/sftpserver/users' < test-users
           docker exec "$SFTP" sftp-user apply
           ssh-keygen -q -t ed25519 -N '' -f test-key
-          docker exec "$SFTP" sftp-user add dave --no-password
-          docker exec -i "$SFTP" sftp-user add-key dave < test-key.pub
+          docker exec "$SFTP" sftp-user add carol --no-password
+          docker exec -i "$SFTP" sftp-user add-key carol < test-key.pub
       - run: ./run-tests.sh
 ```
 
@@ -243,13 +252,14 @@ var host = sftp.getHost();
 var port = sftp.getMappedPort(22);
 ```
 
-For [several users and keys](#several-users-and-keys), put the users file into
-the test resources, and copy it in place of setting the password:
+For [several users and keys](#several-users-and-keys), put the users file
+without carol into the test resources, and copy it in place of setting the
+password:
 
 ```java
 var sftp = new GenericContainer<>("ghcr.io/carpenter-softworks/sftpserver:2")
         .withCopyFileToContainer(
-                MountableFile.forClasspathResource("sftp-users"), "/etc/sftpserver/users")
+                MountableFile.forClasspathResource("test-users"), "/etc/sftpserver/users")
         .withExposedPorts(22)
         .waitingFor(Wait.forHealthcheck());
 ```
@@ -458,8 +468,15 @@ user, and `key` more than once. A user without `password` and `key` cannot log
 in.
 
 - **The password is a hash:** sha512 (`$6$`), sha256 (`$5$`) or bcrypt
-  (`$2b$`). `openssl passwd -6` asks for a password and prints one. yescrypt
-  (`$y$`), the default of Debian and others, does not work on Alpine.
+  (`$2b$`). `openssl passwd -6` asks for a password and prints one. The LibreSSL
+  of macOS cannot do that, but the image can:
+
+  ```bash
+  docker run --rm -it --entrypoint mkpasswd \
+    ghcr.io/carpenter-softworks/sftpserver:2 -m sha512
+  ```
+
+  yescrypt (`$y$`), the default of Debian and others, does not work on Alpine.
 - **After a change of your own,** run `sftp-user apply` or restart the
   container. Both name the lines with mistakes: `apply` then changes nothing,
   and the server does not start. They can miss a key that is cut off, which
@@ -470,12 +487,15 @@ in.
   container restarts. The next start gives the files in `data` to a new `uid`.
 - **Add keys that others sent you with `sftp-user add-key`.** It refuses lines
   that are not keys. In this file they could add a user.
-- **Mount the folder, not the file.** A folder of the host must belong to
-  `root`. Run `chmod 600` on the file, because it holds password hashes.
+- **Mount the folder, not the file,** so that `sftp-user` can change it. A
+  folder of the host must belong to `root`. Run `chmod 600` on the file, because
+  it holds password hashes.
 - **Mounted read-only, or as a single file,** it works too, but `sftp-user`
   cannot change it, and the server does not start with
   `CARPENTER_SFTP_PASSWORD` set. To end the sessions of a user whom you disabled
-  in the file, run `sftp-user disable NAME`.
+  in the file, run `sftp-user disable NAME`. After a change to a single file,
+  restart the container: many editors replace the file, and `sftp-user apply`
+  then still reads the old one.
 - **Do not let two containers change the same file.** They do not wait for each
   other.
 
