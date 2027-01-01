@@ -13,4 +13,5 @@ include .devkit/make/common.mk
 build: ## build the image and tag it :dev
 	docker build -t "$(IMAGE)" -f docker/Dockerfile .
 
-test: build ## build the image
+test: build ## build the image and run the integration tests
+	IMAGE="$(IMAGE)" tests/run.sh
