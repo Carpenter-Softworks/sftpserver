@@ -79,20 +79,22 @@ two not in front. `unknown` is reserved. A password has at most 256 bytes.
 
 Each user has a home of their own, `/home/<user>`. All uploads belong to
 `CARPENTER_SFTP_UID`, except those of a user with a `--uid`. If you add a
-removed name again, the new user gets the files of the old one.
+removed name again, the new user gets the files of the old one, with another
+user ID only after the next start.
 
 The exit status is `0` when the change is done, `1` when it was refused or
 failed, `2` for a wrong call, and `3` when the user is disabled but a session
 did not end. Repeat a `disable` or `remove` that did not exit with `0`. If it
-exits with `3` again, restart the container.
+exits with `3` again, restart the container first.
 
 While `CARPENTER_SFTP_PASSWORD` is set, every start gives that password to
 `CARPENTER_SFTP_USER`. So `sftp-user` refuses to change it or to remove that
 user, but can disable them. Change the variable instead, or unset it once the
 [users file](#the-users-file) is on a volume.
 
-If you change `CARPENTER_SFTP_USER`, the new user is added. The old one stays
-and can log in until you disable or remove them.
+If you change `CARPENTER_SFTP_USER`, the next start adds the new user. With the
+users file on a volume the old one stays, and can log in until you disable or
+remove them.
 
 ### The users file
 
@@ -235,8 +237,8 @@ place beforehand, and Docker then mounts the volume where the link leads, such
 as over the users file.
 
 The volume `sftp-data` follows `CARPENTER_SFTP_USER`, also when the password is
-unset. If you change that name, the new user gets the files in it, and the old
-one finds an empty folder.
+unset. If you change that name, the files in it move to the new name, and the
+old user finds an empty folder.
 
 The volumes survive restarts and upgrades. To start over with no files, no added
 users and new host keys:

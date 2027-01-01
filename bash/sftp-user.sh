@@ -295,7 +295,7 @@ end_sessions() {
     # The title sshd gives its processes; dots are the only special characters
     pattern="^sshd-session: $(printf '%s' "$SFTP_TARGET" | sed 's/[.]/[.]/g')([ @]|\$)"
     tries=0
-    # Only status 1 says that there are none
+    # Status 1 means that none is left. No other failure may look like that.
     while pids=$(pgrep -f "$pattern") || [ $? -ne 1 ]; do
         [ "$tries" -lt 50 ] || return 1
         others=

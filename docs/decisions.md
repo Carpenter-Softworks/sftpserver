@@ -80,7 +80,7 @@ and not part of the file, where a user may have an ID of their own.
 
 The file has one setting per line below each user, and the command keeps the
 comments in it. `passwd`, `shadow` and `group` are generated from it as a whole
-and switched at once, so no login sees half a change.
+and switched at once, so no login sees a file that is half written.
 
 Rejected:
 

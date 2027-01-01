@@ -441,6 +441,10 @@ case_ownership_running() {
     sftp_user 0 "$c" apply
     owner=$(owner_of "$c" /home/bob/data/file)
     [[ $owner == 0:0 ]] || fail "apply gave the file to $owner"
+    sftp_user 0 "$c" remove bob
+    add_user "$c" bob
+    owner=$(owner_of "$c" /home/bob/data/file)
+    [[ $owner == 0:0 ]] || fail "add gave the file to $owner"
     docker restart "$c" >/dev/null
     wait_ready "$c"
     owner=$(owner_of "$c" /home/bob/data/file)
@@ -452,18 +456,20 @@ case_long_path() {
     local c=$RUN_ID-long_path owner logs
     server long_path
     add_user "$c" bob
+    # After bob in the file, so that the start reaches zoe only if it goes on
+    add_user "$c" zoe
     docker exec "$c" su -s /bin/sh -c '
         cd /home/bob/data
         for i in $(seq 30); do
             mkdir "$1" && cd "$1" || break
         done' bob sh "$(repeat d 200)"
-    docker exec "$c" touch /home/bob/data/file /home/carpenter/data/file
+    docker exec "$c" touch /home/bob/data/file /home/zoe/data/file
     docker restart "$c" >/dev/null
     wait_ready "$c"
     logs=$(docker logs "$c" 2>&1)
     grep -q '/home/bob/data could not be given to 1000:1000' <<<"$logs" ||
         fail "the path is not too long, or the log does not say so"
-    for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/carpenter/data/file)"; do
+    for owner in "$(owner_of "$c" /home/bob/data/file)" "$(owner_of "$c" /home/zoe/data/file)"; do
         [[ $owner == 1000:1000 ]] || fail "a file belongs to $owner, not 1000:1000"
     done
     logs_in "$c" bob bob-secret
@@ -502,7 +508,7 @@ case_user_add() {
 }
 
 case_user_add_refused() {
-    local c=$RUN_ID-user_add_refused before name uid input long max homes
+    local c=$RUN_ID-user_add_refused before name uid input long max homes owner
     server user_add_refused
     sftp_user 0 "$c" list
     before=$OUTPUT
@@ -539,6 +545,12 @@ case_user_add_refused() {
     homes=$(docker exec "$c" ls /home)
     [[ $homes == carpenter ]] || fail "a refused add made a home: $homes"
     logs_in "$c" carpenter "$PASSWORD"
+
+    # A link in place of the folder must not lead root elsewhere
+    docker exec "$c" sh -c 'mkdir /home/eve && ln -s /etc /home/eve/data'
+    sftp_user 1 "$c" add eve <<<valid-secret
+    owner=$(owner_of "$c" /etc)
+    [[ $owner == 0:0 ]] || fail "add gave /etc to $owner"
 
     # The longest name and password are fine, so add does not refuse everything
     name=$(repeat n 32)
@@ -771,7 +783,7 @@ case_users_readonly() {
     wait_ready "$c-folder"
     unchanged "$c-folder" "$users" "$list"
     [[ $ERRORS == *read-only* ]] || fail "the error does not say read-only"
-    # Ends the sessions of a user who was disabled by hand
+    # There is nothing to save for a user who is disabled already
     sftp_user 0 "$c-folder" disable dave
     sftp_user 1 "$c-folder" disable bob
 
@@ -1025,6 +1037,8 @@ done
 printf '%s\n' "$SFTP_TEST_PASSWORD"
 END
     chmod +x "$askpass"
+    # Else a failing case would leave the client behind
+    trap ': >"$TMP/$RUN_ID-sessions_pending.askpass.answer"' EXIT
     server sessions_pending "${HARDENED[@]}"
     add_user "$c" bob
     echo 'mkdir data/pending' |
@@ -1057,15 +1071,27 @@ case_sessions_root() {
     no_session "$c" bob disable
     session_ended first
     probe_session "$c" bob2 other
+
+    # Disabled by hand, or by a call that could not end the session
+    sftp_user 0 "$c" enable bob
+    hold_session "$c" bob second
+    docker exec "$c" sed -i '/^user bob$/a disabled' /etc/sftpserver/users
+    sftp_user 0 "$c" disable bob
+    no_session "$c" bob disable
+    session_ended second
+    probe_session "$c" bob2 other
 }
 
-# A process that has the title of a session and ignores the signal
+# A process that has the title of a session and ignores the signal. BusyBox looks
+# at the end of the title for the command to run.
 case_sessions_stuck() {
-    local c=$RUN_ID-sessions_stuck
+    local c=$RUN_ID-sessions_stuck rc=0
     server sessions_stuck
     add_user "$c" bob
     docker exec -d "$c" sh -c 'trap "" TERM; exec -a "sshd-session: bob @/sleep" /bin/sleep 600'
     wait_for "process of bob" has_session "$c" bob
+    docker exec "$c" sh -c 'sftp-user disable bob & sleep 1; kill -TERM $!; wait $!' || rc=$?
+    ((rc == 3)) || fail "disable exited with $rc after a signal, not 3"
     sftp_user 3 "$c" remove bob
     [[ $ERRORS == *'bob is disabled'* ]] || fail "the error does not say that bob is disabled"
     sftp_user 0 "$c" list

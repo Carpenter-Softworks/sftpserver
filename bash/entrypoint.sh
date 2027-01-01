@@ -42,8 +42,10 @@ table=$(sftp-user list)
 gid=${CARPENTER_SFTP_GID:-1000}
 printf '%s\n' "$table" | sed 1d | while read -r name uid _; do
     data=/home/$name/data
-    find "$data" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>/dev/null ||
-        echo "Some files in $data could not be given to $uid:$gid" >&2
+    # The exit status misses a failure in all but the last batch of files. The
+    # messages are only counted, because they hold names that users chose.
+    failures=$(find "$data" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>&1 | wc -l)
+    [ "$failures" -eq 0 ] || echo "Some files in $data could not be given to $uid:$gid" >&2
 done
 
 # Generate missing host keys; mount a volume here to keep them across containers
