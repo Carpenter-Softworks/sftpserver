@@ -6,14 +6,24 @@ LABEL org.opencontainers.image.title="sftpserver" \
       org.opencontainers.image.vendor="Carpenter Softworks" \
       org.opencontainers.image.licenses="MIT"
 
+# The account files move aside: sftp-user renders them with the SFTP users into
+# a directory of /run/sftpserver and switches the link "current" to it. Until
+# then it leads to the untouched files.
 # The upgrade brings fixes that are newer than the base image. Versions are not
 # pinned: Alpine removes old ones, so a pin would break later builds.
 # hadolint ignore=DL3018
 RUN apk upgrade --no-cache && \
     apk add --no-cache openssh-server tzdata && \
-    addgroup -S sftpusers
+    addgroup -S sftpusers && \
+    mkdir -p /usr/share/sftpserver /etc/sftpserver /run/sftpserver && \
+    ln -s /usr/share/sftpserver /run/sftpserver/current && \
+    for file in passwd shadow group; do \
+        mv "/etc/$file" /usr/share/sftpserver/ && \
+        ln -s "/run/sftpserver/current/$file" "/etc/$file" || exit 1; \
+    done
 
 COPY --chmod=755 bash/entrypoint.sh /entrypoint.sh
+COPY --chmod=755 bash/sftp-user.sh /usr/local/bin/sftp-user
 COPY --chmod=644 docker/sshd_config /etc/ssh/sshd_config
 
 EXPOSE 22

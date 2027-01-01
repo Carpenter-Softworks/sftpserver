@@ -10,8 +10,11 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 
 ## Layout
 
-- `bash/entrypoint.sh`: creates the user at startup and starts sshd. It runs
-  under BusyBox `sh`, so it is POSIX shell, not bash.
+- `bash/entrypoint.sh`: applies the variables and the users file at startup, and
+  starts sshd. It runs under BusyBox `sh`, so it is POSIX shell, not bash.
+- `bash/sftp-user.sh`: the command `sftp-user`, which manages the users. It
+  alone reads and writes `/etc/sftpserver/users`, and generates `passwd`,
+  `shadow` and `group` in `/run/sftpserver` from it. POSIX shell too.
 - `docker/sshd_config`: the server's configuration. Nothing changes it at
   startup.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
@@ -60,9 +63,8 @@ rights checks that the package is public and linked to the repository.
   one in, and `make lint-repo` verifies it.
 - The version of a release is its git tag, such as `1.0.0`, without a `v`. No
   file repeats it.
-- The environment variables, the port, the volume paths and the image tags are
-  the interface that semantic versioning covers. Changing one in a way that
-  breaks users needs a new major version.
+- `README.md` lists under "Versions" the interface that semantic versioning
+  covers. Changing it in a way that breaks users needs a new major version.
 - Describe what changes for users under "Unreleased" in `CHANGELOG.md`.
 - Work lands on `main` only through a branch and a pull request.
 - A fix for a failing gate fixes the cause. Do not suppress a finding without a

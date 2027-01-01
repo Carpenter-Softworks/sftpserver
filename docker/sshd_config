@@ -5,7 +5,7 @@ HostKey /etc/ssh/keys/ssh_host_rsa_key
 HostKey /etc/ssh/keys/ssh_host_ecdsa_key
 HostKey /etc/ssh/keys/ssh_host_ed25519_key
 
-# The entrypoint puts the SFTP user into this group
+# sftp-user puts every SFTP user into this group
 AllowGroups sftpusers
 PermitRootLogin no
 PasswordAuthentication yes

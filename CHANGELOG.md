@@ -3,6 +3,35 @@
 All notable changes for users of the image are documented here. Versions follow
 [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Added
+
+- More than one user. `sftp-user`, run through `docker exec`, adds, lists,
+  disables, enables and removes users and changes their passwords, without a
+  restart.
+- Removing or disabling a user ends their open sessions.
+- The users are kept in `/etc/sftpserver/users`, with hashed passwords. Mount a
+  volume at `/etc/sftpserver` to keep them, or a folder with a file of your own.
+- `CARPENTER_SFTP_PASSWORD` can be left unset when there is such a file.
+- The Compose file has two new volumes: `sftp-users` for that file and
+  `sftp-homes` for the files of added users.
+
+### Changed
+
+- **Breaking:** user names have at most 32 characters and no `$` at the end, and
+  `unknown` is reserved.
+- **Breaking:** after a change of `CARPENTER_SFTP_USER`, the user with the old
+  name can still log in if the users are on a volume, as with the new Compose
+  file. `sftp-user remove` ends that.
+- `CARPENTER_SFTP_GID` applies to every user, and `CARPENTER_SFTP_UID` to every
+  user without an ID of their own.
+- A password of more than 256 bytes is refused. Before, nobody could log in with
+  one.
+- Files that cannot be given to their user at the start are reported in the log.
+  They no longer keep the server from starting.
+- `/etc/passwd`, `/etc/shadow` and `/etc/group` are symlinks to generated files.
+
 ## [1.0.0]
 
 The first published version. Changes are relative to the image that had to be

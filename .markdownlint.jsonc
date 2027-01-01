@@ -1,0 +1,6 @@
+{
+  "extends": ".devkit/markdown/markdownlint.jsonc",
+  // Every version in CHANGELOG.md has the same headings, such as "Added". Within
+  // one version they stay unique.
+  "MD024": { "siblings_only": true }
+}

@@ -61,3 +61,41 @@ Rejected for the name:
 Consequences: each version releases two images, and both are tested and scanned.
 Before the GUI is built, 3.0.0 measures the JVM against a native build, and
 confirms that a GUI of our own still beats pointing users to an existing server.
+
+## ADR-3: One file holds the users, and the variables own the first one
+
+**Status:** Proposed
+**Date:** 2027-01-01
+
+Context: 2.0.0 keeps its users in one file on a volume, which a command changes
+at runtime. The variables of 1.0.0 create the first user, and people change that
+password by editing `.env` and starting the container again. So the file and the
+variables can disagree.
+
+Decision: while `CARPENTER_SFTP_PASSWORD` is set, every start writes it to the
+file for `CARPENTER_SFTP_USER`, and the command refuses to change that password
+or to remove that user. Without the variable, the file alone counts.
+`CARPENTER_SFTP_UID` and `CARPENTER_SFTP_GID` are settings of the whole server
+and not part of the file, where a user may have an ID of their own.
+
+The file has one setting per line below each user, and the command keeps the
+comments in it. `passwd`, `shadow` and `group` are generated from it as a whole
+and switched at once, so no login sees a file that is half written.
+
+Rejected:
+
+- **The variables only create the user.** A password changed in `.env` would not
+  apply, and the old one would stay valid. Only the log could say so.
+- **The last change wins.** It needs a record of the last applied variable, and
+  setting the variable back to an earlier value would do nothing.
+- **The user ID of the variable is copied into the file.** Changing the variable
+  would then no longer reach the users that exist already.
+- **One line per user, like `passwd`.** Several keys of a user do not fit on it.
+- **YAML or JSON.** It needs a parser in the image.
+- **`adduser` at runtime.** It refuses a user ID that is in use, and it changes
+  the account files one after the other.
+
+Consequences: whoever runs the command sees a conflict at once, while a start
+overwrites the password silently. A program that manages the users, such as the
+GUI of 3.0.0, cannot change the password of the variables' user or remove them
+until the password variable is gone.
