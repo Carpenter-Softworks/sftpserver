@@ -3,11 +3,20 @@
 All notable changes for users of the image are documented here. Versions follow
 [semantic versioning](https://semver.org).
 
-## [Unreleased]
+## [1.0.0]
+
+The first published version. Changes are relative to the image that had to be
+built locally.
+
+### Added
+
+- The image is published for amd64 and arm64 as
+  `ghcr.io/carpenter-softworks/sftpserver`, with an SBOM and build provenance.
 
 ### Changed
 
-- The image is now named `ghcr.io/carpenter-softworks/sftpserver`.
+- The image's name is `ghcr.io/carpenter-softworks/sftpserver` in the Compose
+  file too.
 - `make build` replaces `build.sh` and tags the image `:dev`.
 - A container is healthy after about a second instead of five.
 - The Compose file drops every capability that the server does not need and sets

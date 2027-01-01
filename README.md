@@ -10,16 +10,14 @@ directory and has no shell access.
 
 ## Quick start
 
-You need Docker with the Compose plugin, and `make` to build the image. Run
-these from the repository root:
-
 ```bash
-make build
-cp deploy/.env.example deploy/.env    # then set a password in deploy/.env
-VERSION=dev docker compose -f deploy/compose.yml up -d
+docker run -d --name sftpserver \
+  -p 127.0.0.1:2222:22 \
+  -e CARPENTER_SFTP_PASSWORD='changeit' \
+  ghcr.io/carpenter-softworks/sftpserver:1
 ```
 
-Connect with the username and password from `deploy/.env`:
+Connect with the password from above:
 
 ```bash
 sftp -P 2222 carpenter@localhost
@@ -31,28 +29,87 @@ You land in `/`, which is read-only. Upload into `data/`:
 sftp> put report.csv data/
 ```
 
+Without volumes, files and host keys are lost when the container is removed. To
+keep them, use [Compose](#compose) or mount the paths under [Stored
+data](#stored-data).
+
 ## Configuration
 
-Set these in `deploy/.env`:
-
-| Variable                  | Default        | Description                                 |
-| ------------------------- | -------------- | ------------------------------------------- |
-| `CARPENTER_SFTP_PASSWORD` | none, required | Login password                              |
-| `CARPENTER_SFTP_USER`     | `carpenter`    | Login username                              |
-| `CARPENTER_SFTP_UID`      | `1000`         | User ID that owns uploaded files            |
-| `CARPENTER_SFTP_GID`      | `1000`         | Group ID that owns uploaded files           |
-| `CARPENTER_SFTP_TIMEZONE` | `UTC`          | Container timezone, such as `Europe/Berlin` |
-| `VERSION`                 | `latest`       | Image tag to run; `make build` makes `dev`  |
+| Variable                  | Default        | Description                       |
+| ------------------------- | -------------- | --------------------------------- |
+| `CARPENTER_SFTP_PASSWORD` | none, required | Login password                    |
+| `CARPENTER_SFTP_USER`     | `carpenter`    | Login username                    |
+| `CARPENTER_SFTP_UID`      | `1000`         | User ID that owns uploaded files  |
+| `CARPENTER_SFTP_GID`      | `1000`         | Group ID that owns uploaded files |
+| `TZ`                      | `UTC`          | Timezone, such as `Europe/Berlin` |
 
 The image's own users, such as `root`, and their user IDs are refused.
+
+## In tests
+
+The container is healthy about a second after its start, as soon as sshd
+listens. Wait for that instead of sleeping.
+
+### GitHub Actions
+
+A service container is healthy before the first step runs:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      sftp:
+        image: ghcr.io/carpenter-softworks/sftpserver:1
+        env:
+          CARPENTER_SFTP_PASSWORD: changeit
+        ports:
+          - 2222:22
+    steps:
+      - run: ./run-tests.sh # reaches the server on localhost:2222
+```
+
+### Testcontainers
+
+In Java:
+
+```java
+var sftp = new GenericContainer<>("ghcr.io/carpenter-softworks/sftpserver:1")
+        .withEnv("CARPENTER_SFTP_PASSWORD", "changeit")
+        .withExposedPorts(22)
+        .waitingFor(Wait.forHealthcheck());
+sftp.start();
+var host = sftp.getHost();
+var port = sftp.getMappedPort(22);
+```
+
+Every new container has new host keys, so let the client of a test accept any
+key, or mount `/etc/ssh/keys`.
+
+## Compose
+
+`deploy/` holds a Compose file that keeps the data in volumes and takes every
+capability from the container that the server does not need. Run these from the
+repository root:
+
+```bash
+cp deploy/.env.example deploy/.env    # then set a password in deploy/.env
+docker compose -f deploy/compose.yml up -d
+```
+
+The settings are in `deploy/.env`: the variables from above, and these two.
+
+| Variable                  | Default  | Description                                 |
+| ------------------------- | -------- | ------------------------------------------- |
+| `CARPENTER_SFTP_TIMEZONE` | `UTC`    | Container timezone, in place of `TZ`        |
+| `VERSION`                 | `latest` | Image tag to run, see [Versions](#versions) |
 
 Put the password in single quotes. Otherwise Compose treats `$` as the start of
 a variable and cuts the password short.
 
-Run `docker compose -f deploy/compose.yml up -d` again to apply changes, with
-`VERSION=dev` in front or in `deploy/.env`.
+Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
 
-## Connecting
+### Connecting
 
 | From                                        | Address          |
 | ------------------------------------------- | ---------------- |
@@ -86,21 +143,37 @@ with:
 ssh-keygen -R '[localhost]:2222'
 ```
 
-## Running without Compose
+## Versions
 
-Only the password is required. The variables above work here too, except that
-the timezone is set with `TZ`:
+Images are published for amd64 and arm64 as
+`ghcr.io/carpenter-softworks/sftpserver`, and the changes are listed in the
+[changelog](CHANGELOG.md).
 
-```bash
-docker run -d --name sftpserver \
-  -p 127.0.0.1:2222:22 \
-  -e CARPENTER_SFTP_PASSWORD='changeit' \
-  ghcr.io/carpenter-softworks/sftpserver:dev
-```
+| Tag      | Moves to                             |
+| -------- | ------------------------------------ |
+| `1.0.0`  | nothing, it always stays the same    |
+| `1.0`    | the newest fix of 1.0                |
+| `1`      | the newest version without a break   |
+| `latest` | the newest version, breaks included  |
 
-Without volumes, files and host keys are lost when the container is removed.
-`deploy/compose.yml` also takes every capability from the container that the
-server does not need; `docker run` leaves it Docker's defaults.
+Versions follow [semantic versioning](https://semver.org). These are the
+interface, and only a new major version changes them in a way that breaks their
+use:
+
+- the environment variables and their defaults
+- port 22 in the container
+- the volume paths `/home/<user>/data` and `/etc/ssh/keys`
+- what the image tags mean
+
+Everything else can change in any version, such as the versions of Alpine and
+OpenSSH, the algorithms they offer, and the text of the log.
+
+## Limits
+
+- A read-only root filesystem (`docker run --read-only`) is not supported: the
+  user is created at startup, which writes to `/etc`.
+- There is one user, with a password. Public keys are not supported.
+- The health check only confirms that sshd listens, not that a login works.
 
 ## Troubleshooting
 
@@ -111,5 +184,8 @@ docker compose -f deploy/compose.yml ps
 docker compose -f deploy/compose.yml logs sftpserver
 ```
 
-The health check only confirms that the SSH port is open, not that a login
-works.
+## Development
+
+`make build` builds the image as `ghcr.io/carpenter-softworks/sftpserver:dev`,
+and `make test` tests it. To run it with Compose, set `VERSION=dev` in
+`deploy/.env`. [`AGENTS.md`](AGENTS.md) describes the layout and the gates.
