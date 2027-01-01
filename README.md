@@ -498,6 +498,43 @@ delete the two volumes that production now uses.
 Users whom you added in test mode do not come along. Their files are in the
 volume `deploy_sftp-homes`.
 
+## Coming from atmoz/sftp
+
+Clients connect as before, and every user is confined to `/home/<user>` here
+too. What changes is how you set up the server:
+
+| atmoz/sftp                                    | Here                                                            |
+| --------------------------------------------- | --------------------------------------------------------------- |
+| `foo:pass`, as an argument or in `SFTP_USERS` | `CARPENTER_SFTP_USER=foo` and `CARPENTER_SFTP_PASSWORD=pass`    |
+| More than one user                            | [`sftp-user add`](#users), or a [users file](#the-users-file)   |
+| `/etc/sftp/users.conf`                        | `/etc/sftpserver/users`, in another format                      |
+| A hashed password, `foo:$6$...:e`             | `password $6$...` in the users file                             |
+| A user ID, `foo:pass:1001`                    | `CARPENTER_SFTP_UID`, or `--uid` for a single user              |
+| A group ID, `foo:pass:1001:100`               | `CARPENTER_SFTP_GID`, the same for all users                    |
+| A folder, `foo:pass:::upload`                 | `data`, which every home has                                    |
+| Public keys in `/home/foo/.ssh/keys`          | [`sftp-user add-key`](#public-keys), or `key` in the users file |
+| Host keys in `/etc/ssh`                       | The same files in `/etc/ssh/keys`                               |
+| `/etc/sftp.d` and `/etc/ssh/sshd_config.d`    | Nothing. Build an image of your own from this one               |
+
+Passwords in the users file are always hashed. The two variables in the first
+row are for tests: [in production](#in-production), every user comes from
+`sftp-user` or the users file.
+
+If your tests upload to another folder than `data`, mount a volume with its name
+and leave them as they are:
+
+```bash
+docker run -d --name sftpserver \
+  -p 127.0.0.1:2222:22 \
+  -e CARPENTER_SFTP_USER=foo \
+  -e CARPENTER_SFTP_PASSWORD='pass' \
+  -v /home/foo/upload \
+  ghcr.io/carpenter-softworks/sftpserver:2
+```
+
+You can keep a volume that you mounted at `/home`, with the files in it. Give
+each user the user ID they had before, or they cannot change their old files.
+
 ## Versions
 
 Images are published for amd64 and arm64 as
