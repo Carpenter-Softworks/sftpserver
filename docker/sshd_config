@@ -20,12 +20,15 @@ ForceCommand internal-sftp -R
 ChrootDirectory %h
 DisableForwarding yes
 
-# These two are for tests, and sshd_config.production has others. The default
+# These three are for tests, and sshd_config.production has others. The default
 # drops logins at random from the 11th that is still in progress.
 MaxStartups 500
 # Clients behind the published port can share one source IP, so a few failed
 # logins would otherwise lock all of them out
 PerSourcePenalties no
+# Keys that a client offers count too, all but the first few. The default of 6
+# disconnects a client with 12 keys before it can send the password.
+MaxAuthTries 100
 UseDNS no
 PrintMotd no
 

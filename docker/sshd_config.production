@@ -10,6 +10,8 @@ PerSourceNetBlockSize 32:64
 # A plain number refuses only beyond it, not at random from the 11th as the
 # default does
 MaxStartups 100
+# OpenSSH's default
+MaxAuthTries 6
 # A login that does not finish holds a slot, by default for 120 s
 LoginGraceTime 30
 # A client that vanished is gone after 4 minutes
