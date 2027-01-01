@@ -1,6 +1,6 @@
 services:
   sftpserver:
-    image: carpenter-softworks/sftpserver:${VERSION:-latest}
+    image: ghcr.io/carpenter-softworks/sftpserver:${VERSION:-latest}
     restart: unless-stopped
     env_file:
       - .env

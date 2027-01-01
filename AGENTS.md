@@ -1,0 +1,40 @@
+# sftpserver
+
+An SFTP server in a container for integration tests, published by Carpenter
+Softworks under the MIT license. It runs OpenSSH on Alpine Linux.
+
+Read `docs/decisions.md` before proposing a design: it records what is settled
+and which alternatives were rejected. Record a new load-bearing decision there,
+in the same entry format. `make lint-repo` checks each entry's `## ADR-N`
+heading and that it has exactly one `**Status:**`, Accepted or Proposed.
+
+## Layout
+
+- `bash/entrypoint.sh`: creates the user at startup and starts sshd. It runs
+  under BusyBox `sh`, so it is POSIX shell, not bash.
+- `docker/Dockerfile`: the image. The build context is the repository root, and
+  `.dockerignore` excludes every file it does not name.
+- `deploy/`: the Compose file for users, with its example settings.
+
+## Gates
+
+- `make lint-repo`: the repository gates (`devkitw`, pins, decisions log,
+  secrets, Markdown). Run it before every commit. It needs Node and npm.
+- `make test`: builds the image.
+- `make gate`: both. Run it before a push. `make hooks` installs it as a push
+  hook, once per clone and after each devkit bump.
+
+## Rules
+
+- devkit is pinned in `devkit.toml`. Never edit `devkitw`: a bump copies the new
+  one in, and `make lint-repo` verifies it.
+- The version of a release is its git tag, such as `1.0.0`, without a `v`. No
+  file repeats it.
+- The environment variables, the port, the volume paths and the image tags are
+  the interface that semantic versioning covers. Changing one in a way that
+  breaks users needs a new major version.
+- Describe what changes for users under "Unreleased" in `CHANGELOG.md`.
+- Work lands on `main` only through a branch and a pull request.
+- A fix for a failing gate fixes the cause. Do not suppress a finding without a
+  recorded reason next to the suppression.
+- Never commit secrets, and never log passwords.
