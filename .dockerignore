@@ -2,3 +2,4 @@
 !bash/entrypoint.sh
 !bash/sftp-user.sh
 !docker/sshd_config
+!docker/sshd_config.production

@@ -9,8 +9,14 @@ Instead, [report it
 privately](https://github.com/Carpenter-Softworks/sftpserver/security/advisories/new)
 through GitHub's private vulnerability reporting on this repository.
 
-This server is for integration tests. That failed logins are not rate-limited is
-intended and no vulnerability.
+In test mode, the default, failed logins are not rate-limited. That is intended
+and no vulnerability.
+
+In both modes it is a vulnerability if a user can leave their home, if somebody
+can log in as a user who is disabled or removed, or if a read-only user can
+change something. In production mode it is also one if somebody gets around the
+limit on failed logins from one address. Clients that share an address can lock
+each other out: the README documents that.
 
 ## Supported versions
 

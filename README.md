@@ -1,20 +1,31 @@
 # Carpenter SFTP Server
 
-A small SFTP server in a container, for integration tests. It runs OpenSSH on
-Alpine Linux. Every user logs in with a password or a public key, is confined to
-one directory and has no shell access.
+An SFTP server in a container, for integration tests and for production. It runs
+OpenSSH on Alpine Linux. Every user logs in with a password or a public key, is
+confined to one directory and has no shell access.
 
-> **For testing only.** Failed logins are not rate-limited, so that tests with
-> wrong passwords don't lock out other clients. Don't expose it to an untrusted
-> network.
+> **Test mode is the default.** It does not limit failed logins, so that tests
+> with wrong passwords don't lock out other clients. Before other machines can
+> reach the server, turn on [production mode](#in-production).
 
-## Quick start
+|                         | Test mode            | Production mode                     |
+| ----------------------- | -------------------- | ----------------------------------- |
+| Turned on by            | default              | `CARPENTER_SFTP_MODE=production`    |
+| Repeated failed logins  | not limited          | block the address for a while       |
+| Logins in progress      | 500, for 120 s each  | 100, for 30 s each                  |
+| First user              | from variables       | with `sftp-user` or in a users file |
+| Volumes                 | optional             | required                            |
+| Compose file            | `deploy/compose.yml` | `deploy/compose.production.yml`     |
+
+## In tests
+
+### Quick start
 
 ```bash
 docker run -d --name sftpserver \
   -p 127.0.0.1:2222:22 \
   -e CARPENTER_SFTP_PASSWORD='changeit' \
-  ghcr.io/carpenter-softworks/sftpserver:1
+  ghcr.io/carpenter-softworks/sftpserver:2
 ```
 
 Connect with the password from above:
@@ -33,24 +44,146 @@ Without volumes, files, added users and host keys are lost when the container is
 removed. To keep them, use [Compose](#compose) or mount the paths under [Stored
 data](#stored-data).
 
-## Configuration
+### Waiting for the server
 
-| Variable                  | Default        | Description                       |
-| ------------------------- | -------------- | --------------------------------- |
-| `CARPENTER_SFTP_PASSWORD` | none           | Password of the first user        |
-| `CARPENTER_SFTP_USER`     | `carpenter`    | Name of the first user            |
-| `CARPENTER_SFTP_UID`      | `1000`         | User ID that owns uploaded files  |
-| `CARPENTER_SFTP_GID`      | `1000`         | Group ID that owns uploaded files |
-| `TZ`                      | `UTC`          | Timezone, such as `Europe/Berlin` |
+The container is healthy about a second after its start, as soon as sshd
+listens. Wait for that instead of sleeping.
 
-The password is required unless there is a [users file](#the-users-file). The
-image's own users, such as `root`, and their user IDs are refused, and so is the
-group ID of the image's group `sftpreadonly`.
+### GitHub Actions
+
+A service container is healthy before the first step runs:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      sftp:
+        image: ghcr.io/carpenter-softworks/sftpserver:2
+        env:
+          CARPENTER_SFTP_PASSWORD: changeit
+        ports:
+          - 2222:22
+    steps:
+      - run: ./run-tests.sh # reaches the server on localhost:2222
+```
+
+### Testcontainers
+
+In Java:
+
+```java
+var sftp = new GenericContainer<>("ghcr.io/carpenter-softworks/sftpserver:2")
+        .withEnv("CARPENTER_SFTP_PASSWORD", "changeit")
+        .withExposedPorts(22)
+        .waitingFor(Wait.forHealthcheck());
+sftp.start();
+var host = sftp.getHost();
+var port = sftp.getMappedPort(22);
+```
+
+Every new container has new host keys, so let the client of a test accept any
+key, or mount `/etc/ssh/keys`.
+
+### Compose
+
+`deploy/compose.yml` keeps the data in volumes and takes every capability from
+the container that the server does not need. Run these from the repository root:
+
+```bash
+cp deploy/.env.example deploy/.env    # then set a password in deploy/.env
+docker compose -f deploy/compose.yml up -d
+```
+
+The settings are in `deploy/.env`: the variables from above, and these two.
+
+| Variable                  | Default  | Description                                 |
+| ------------------------- | -------- | ------------------------------------------- |
+| `CARPENTER_SFTP_TIMEZONE` | `UTC`    | Container timezone, in place of `TZ`        |
+| `VERSION`                 | `latest` | Image tag to run, see [Versions](#versions) |
+
+Put the password in single quotes. Otherwise Compose treats `$` as the start of
+a variable and cuts the password short.
+
+Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
+
+#### Connecting
+
+| From                                        | Address          |
+| ------------------------------------------- | ---------------- |
+| The host                                    | `localhost:2222` |
+| Another service in the same Compose network | `sftpserver:22`  |
+
+Port 2222 is published on `127.0.0.1` only. For other machines, use [production
+mode](#in-production).
+
+## In production
+
+`deploy/compose.production.yml` starts the server in production mode, on port
+2222 of all IPv4 addresses. It needs no settings. From the repository root:
+
+```bash
+docker compose -f deploy/compose.production.yml up -d
+docker compose -f deploy/compose.production.yml exec sftpserver \
+  sftp-user add alice --no-password
+docker compose -f deploy/compose.production.yml exec -T sftpserver \
+  sftp-user add-key alice < alice.pub
+```
+
+[Users](#users) has the other commands. Give your users the fingerprint of the
+host key, so that they can compare it when they connect for the first time:
+
+```bash
+docker compose -f deploy/compose.production.yml exec sftpserver \
+  ssh-keygen -lf /etc/ssh/keys/ssh_host_ed25519_key.pub
+```
+
+Without Compose, set `CARPENTER_SFTP_MODE=production` and mount the volumes. In
+production mode the server does not start:
+
+- **with `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`.** They create a
+  user for tests, whose password everyone who can inspect the container can
+  read.
+- **without volumes** for `/home`, `/etc/sftpserver` and `/etc/ssh/keys`. The
+  files, the users and the host keys would be lost with the container.
+
+### Failed logins
+
+After about four failed connections in a row, sshd refuses the address for about
+20 seconds.
+
+- **Use keys, or long random passwords.** The limit slows down guessing, but
+  still leaves about one guess a second to each address.
+- **Check that the server sees the addresses of your clients.** Log in from two
+  machines and look for `Accepted` in the log. If both have the same address,
+  something in between replaces it, such as Docker Desktop or a proxy. The
+  failed logins of one client then lock out all of them.
+- **Publish the port on an IPv4 address,** as the Compose file does. Clients
+  that come over IPv6 would all have the address of Docker's own proxy.
+- **Limit who can reach the port,** if you know where your clients are. A
+  firewall such as ufw does not do that for a port that Docker publishes: see
+  [Docker's
+  documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/).
+
+### What it does not do
+
+- It logs logins, and the fingerprint of the key that was used, but not which
+  files were transferred.
+- It sets no quota: see [Limits](#limits).
+- Docker keeps the whole log unless you turn on [log
+  rotation](https://docs.docker.com/engine/logging/configure/).
+- It does not update itself. Pull the image and start the container again for
+  fixes of OpenSSH and Alpine:
+
+```bash
+docker compose -f deploy/compose.production.yml pull
+docker compose -f deploy/compose.production.yml up -d
+```
 
 ## Users
 
-The variables create the first user. Since 2.0.0, `sftp-user` manages more of
-them while the server runs, and needs no restart:
+In test mode, variables create the first user. Since 2.0.0, `sftp-user` manages
+more of them while the server runs, and needs no restart:
 
 ```bash
 docker exec -it sftpserver sftp-user add alice    # asks for the password
@@ -86,6 +219,15 @@ In a script, `add` and `password` read the password from standard input:
 
 ```bash
 echo 'changeit' | docker exec -i sftpserver sftp-user add bob
+```
+
+Through Compose, input from a file or a pipe needs `-T`. In production, name the
+other Compose file:
+
+```bash
+docker compose -f deploy/compose.yml exec sftpserver sftp-user add alice
+echo 'changeit' |
+  docker compose -f deploy/compose.yml exec -T sftpserver sftp-user add bob
 ```
 
 A name, of a user or of a home, has at most 32 characters: letters, digits, `_`,
@@ -128,34 +270,39 @@ A user has a home of their own, `/home/<user>`, unless you give them another
 with `--home`. Users with the same home see and change the same files:
 
 ```bash
-docker exec sftpserver sftp-user set alice --home team
-docker exec sftpserver sftp-user set bob --home team --read-only
+docker exec -it sftpserver sftp-user add carol --home team
+docker exec -it sftpserver sftp-user add dave --home team --read-only
 ```
 
 They must have the same user ID. `set --home` moves no files: the user sees what
 is in the new home, and the old files stay where they are. A new user gets what
 is already in their home: the files of a removed user with that name, or here,
-with the name `team`, those of alice and bob. If such files belong to another
+with the name `team`, those of carol and dave. If such files belong to another
 user ID, restart the container. Only a start gives such files to the user.
 
 To share a single folder instead, mount one volume into several homes, next to
-`data`. In a home where it has `:ro`, nobody can change it. Volumes can only be
-added to a new container, so keep the users and the homes in volumes too:
+`data`. In a home where it has `:ro`, nobody can change it.
+`deploy/compose.shared-folder.yml` is an example, in which alice can write and
+bob can only read:
+
+```yaml
+volumes:
+  - sftp-shared:/home/alice/shared
+  - sftp-shared:/home/bob/shared:ro
+```
+
+Put your own names there and add it to the other Compose file:
 
 ```bash
-docker run -d --name sftpserver \
-  -p 127.0.0.1:2222:22 \
-  -v sftp-users:/etc/sftpserver -v sftp-homes:/home \
-  -v sftp-shared:/home/team/shared \
-  -v sftp-shared:/home/backup/shared:ro \
-  -e CARPENTER_SFTP_PASSWORD='changeit' \
-  ghcr.io/carpenter-softworks/sftpserver:1
+docker compose -f deploy/compose.production.yml \
+  -f deploy/compose.shared-folder.yml up -d
 ```
 
 All users in whose home it has no `:ro` need the same user ID, read-only ones
-too, because every start gives it to them. If it holds files already, restart
-the container after you have added its users. A home itself and its `data`
-cannot have `:ro`. Use `--read-only` for that.
+too, because a new volume is given to the first of them. If it holds files of
+`root` already, restart the container after you have added its users. Files of
+other owners keep them: see [Stored data](#stored-data). A home itself and its
+`data` cannot have `:ro`. Use `--read-only` for that.
 
 **Never mount anything below `data` or below a shared folder, and never mount a
 folder that users could write to as a home.** The names in it can be a trap.
@@ -166,7 +313,7 @@ users file. In a home, they can make sshd run a program of theirs.
 
 `sftp-user` keeps the users in `/etc/sftpserver/users`. To keep them when the
 container is replaced, mount a volume at `/etc/sftpserver`, and one at `/home`
-for their files. The [Compose](#compose) file does both.
+for their files. Both Compose files do that.
 
 You can also write the file yourself. Leave `CARPENTER_SFTP_PASSWORD` unset
 then, or every start adds its user to your file:
@@ -201,7 +348,7 @@ in.
   `sftp-user list-keys NAME` finds.
 - **Before you change a `uid` or delete a user by hand,** disable the user with
   `sftp-user disable NAME`. Otherwise their open sessions go on until the
-  container restarts. The next start gives existing files to a new `uid`.
+  container restarts. The next start gives the files in `data` to a new `uid`.
 - **Add keys that others sent you with `sftp-user add-key`.** It refuses lines
   that are not keys. In this file they could add a user.
 - **Mount the folder, not the file.** A folder of the host must belong to
@@ -213,88 +360,21 @@ in.
 - **Do not let two containers change the same file.** They do not wait for each
   other.
 
-## In tests
+## Configuration
 
-The container is healthy about a second after its start, as soon as sshd
-listens. Wait for that instead of sleeping.
+| Variable                  | Default     | Description                       |
+| ------------------------- | ----------- | --------------------------------- |
+| `CARPENTER_SFTP_MODE`     | `test`      | `test` or `production`            |
+| `CARPENTER_SFTP_PASSWORD` | none        | Password of the first user        |
+| `CARPENTER_SFTP_USER`     | `carpenter` | Name of the first user            |
+| `CARPENTER_SFTP_UID`      | `1000`      | User ID that owns uploaded files  |
+| `CARPENTER_SFTP_GID`      | `1000`      | Group ID that owns uploaded files |
+| `TZ`                      | `UTC`       | Timezone, such as `Europe/Berlin` |
 
-### GitHub Actions
-
-A service container is healthy before the first step runs:
-
-```yaml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      sftp:
-        image: ghcr.io/carpenter-softworks/sftpserver:1
-        env:
-          CARPENTER_SFTP_PASSWORD: changeit
-        ports:
-          - 2222:22
-    steps:
-      - run: ./run-tests.sh # reaches the server on localhost:2222
-```
-
-### Testcontainers
-
-In Java:
-
-```java
-var sftp = new GenericContainer<>("ghcr.io/carpenter-softworks/sftpserver:1")
-        .withEnv("CARPENTER_SFTP_PASSWORD", "changeit")
-        .withExposedPorts(22)
-        .waitingFor(Wait.forHealthcheck());
-sftp.start();
-var host = sftp.getHost();
-var port = sftp.getMappedPort(22);
-```
-
-Every new container has new host keys, so let the client of a test accept any
-key, or mount `/etc/ssh/keys`.
-
-## Compose
-
-`deploy/` holds a Compose file that keeps the data in volumes and takes every
-capability from the container that the server does not need. Run these from the
-repository root:
-
-```bash
-cp deploy/.env.example deploy/.env    # then set a password in deploy/.env
-docker compose -f deploy/compose.yml up -d
-```
-
-The settings are in `deploy/.env`: the variables from above, and these two.
-
-| Variable                  | Default  | Description                                 |
-| ------------------------- | -------- | ------------------------------------------- |
-| `CARPENTER_SFTP_TIMEZONE` | `UTC`    | Container timezone, in place of `TZ`        |
-| `VERSION`                 | `latest` | Image tag to run, see [Versions](#versions) |
-
-Put the password in single quotes. Otherwise Compose treats `$` as the start of
-a variable and cuts the password short.
-
-Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
-
-To manage the [users](#users), call `sftp-user` through Compose. Input from a
-file or a pipe needs `-T`:
-
-```bash
-docker compose -f deploy/compose.yml exec sftpserver sftp-user add alice
-echo 'changeit' |
-  docker compose -f deploy/compose.yml exec -T sftpserver sftp-user add bob
-```
-
-### Connecting
-
-| From                                        | Address          |
-| ------------------------------------------- | ---------------- |
-| The host                                    | `localhost:2222` |
-| Another service in the same Compose network | `sftpserver:22`  |
-
-Port 2222 is published on `127.0.0.1` only. To accept connections from other
-machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
+In test mode the password is required unless there is a [users
+file](#the-users-file). Production mode refuses it and `CARPENTER_SFTP_USER`.
+The image's own users, such as `root`, and their user IDs are refused, and so is
+the group ID of the image's group `sftpreadonly`.
 
 ## Stored data
 
@@ -305,16 +385,22 @@ machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 | `sftp-users`     | `/etc/sftpserver`     | The [users file](#the-users-file)       |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
-At every start, everything in a home is given to the ID of its users and the
-configured group ID. Only `/home` and the home itself belong to `root`. Keep
-that in mind when you mount a folder of the host there. A folder next to `data`
-stays as it is if you mount it with `:ro`. The log then says that some files
-could not be changed, which does not matter as long as the user can read them.
-Stop a container before you start another one with the same volumes.
+At every start, everything in `data` is given to the ID of its users and the
+configured group ID. That also changes the files of a folder of the host that
+you mount there. Next to `data`, a start only gives away what belongs to `root`,
+such as a new volume. Files of other owners stay as they are, so you can mount
+sample files there. If users cannot change them but should, give them the right
+owner yourself while the container is stopped.
+
+With `:ro`, not even files of `root` change. The log then says that some files
+could not be given away, which does not matter as long as the users can read
+them. `/home` and the home itself always belong to `root`. Stop a container
+before you start another one with the same volumes.
 
 `<user>` is the value of `CARPENTER_SFTP_USER`, and `sftp-data` follows it, also
 when the password is unset. If you change that name, the files in it move to the
-new name, and the old user finds an empty folder.
+new name, and the old user finds an empty folder. Production mode has no such
+volume: all files are in `sftp-homes`.
 
 The volumes survive restarts and upgrades. To start over with no files, no added
 users and new host keys:
@@ -330,6 +416,49 @@ with:
 ssh-keygen -R '[localhost]:2222'
 ```
 
+## Upgrading from 1.x
+
+### For tests
+
+Change the image tag to `2`. With Compose, take the new `deploy/compose.yml` and
+set `VERSION=2` in `deploy/.env`. The variables, the paths and the port are the
+same. The [changelog](CHANGELOG.md) lists the breaks, and two of them matter if
+you keep volumes:
+
+- The start also gives files of `root` next to `data` to the user. If you mount
+  a folder with such files there, `:ro` keeps them as they are.
+- If you change `CARPENTER_SFTP_USER`, the user with the old name stays in the
+  users file and can still log in. Remove them with `sftp-user remove NAME`.
+
+### From tests to production
+
+Both Compose files name the service and the volumes alike, so the users and the
+host keys stay, and only one of the two can run at a time.
+
+1. Stop the old server, without `-v`:
+`docker compose -f deploy/compose.yml down` 2. The uploads of the first user are
+in the volume `sftp-data`. Add it to both lists of volumes in
+`deploy/compose.production.yml`, with the name of your user if it is not
+`carpenter`:
+
+   ```yaml
+   services:
+     sftpserver:
+       volumes:
+         - sftp-data:/home/carpenter/data
+   volumes:
+     sftp-data:
+   ```
+
+3. Of `deploy/.env`, only `VERSION` counts for this file: set it to `2`. If the
+   uploads have a user or group ID other than `1000`, set `CARPENTER_SFTP_UID`
+   and `CARPENTER_SFTP_GID` under `environment` in
+   `deploy/compose.production.yml`.
+4. Start the server with `deploy/compose.production.yml`.
+5. Add the user with `sftp-user add carpenter`. If you have run 2.x in test mode
+   before, they exist already, with the password from the variable. Give them a
+   new one with `sftp-user password carpenter`.
+
 ## Versions
 
 Images are published for amd64 and arm64 as
@@ -338,9 +467,9 @@ Images are published for amd64 and arm64 as
 
 | Tag      | Moves to                             |
 | -------- | ------------------------------------ |
-| `1.0.0`  | nothing, it always stays the same    |
-| `1.0`    | the newest fix of 1.0                |
-| `1`      | the newest version without a break   |
+| `2.0.0`  | nothing, it always stays the same    |
+| `2.0`    | the newest fix of 2.0                |
+| `2`      | the newest version without a break   |
 | `latest` | the newest version, breaks included  |
 
 Versions follow [semantic versioning](https://semver.org). These are the
@@ -348,6 +477,7 @@ interface, and only a new major version changes them in a way that breaks their
 use:
 
 - the environment variables and their defaults
+- what production mode refuses: it can become less, but not more
 - port 22 in the container
 - the volume paths `/home`, `data` and other folders in a home,
   `/etc/sftpserver` and `/etc/ssh/keys`
@@ -361,14 +491,14 @@ OpenSSH, the algorithms they offer, and the text of the log.
 
 ## Limits
 
-- A read-only root filesystem (`docker run --read-only`) is not supported.
 - Nothing limits how much a user can upload. On a full disk `sftp-user` changes
   nothing, and the server may not start until you free some space.
 - The health check only confirms that sshd listens, not that a login works.
 
 ## Troubleshooting
 
-Check the container's health and logs:
+Check the container's health and logs, in production with the other Compose
+file:
 
 ```bash
 docker compose -f deploy/compose.yml ps
@@ -379,6 +509,10 @@ If a client fails with "Too many authentication failures" before it asks for the
 password, its SSH agent holds many keys, and each one counts as an attempt. Turn
 them off with `sftp -o PubkeyAuthentication=no`, or name the right one with
 `sftp -i KEY -o IdentitiesOnly=yes`.
+
+If the server closes connections in production mode before it asks for a
+password, and the log says `penalty`, there were too many [failed
+logins](#failed-logins) from that address. Wait half a minute.
 
 ## Development
 

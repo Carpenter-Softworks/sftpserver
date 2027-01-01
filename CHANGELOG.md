@@ -14,6 +14,12 @@ All notable changes for users of the image are documented here. Versions follow
 - Logins with public keys, which `sftp-user add-key` adds.
 - Several users can share a home (`--home`), and a user can be read-only
   (`--read-only`). `sftp-user set` changes both later.
+- Production mode, which `CARPENTER_SFTP_MODE=production` turns on. Too many
+  failed logins block an address for a while, and the server does not start with
+  a password in a variable or without volumes. Test mode stays the default.
+- `deploy/compose.production.yml` runs production mode, with a read-only root
+  filesystem and a limit on the number of processes.
+- `deploy/compose.shared-folder.yml`, an example of one folder in two homes.
 - The users are kept in `/etc/sftpserver/users`, with hashed passwords. Mount a
   volume at `/etc/sftpserver` to keep them, or a folder with a file of your own.
 - `CARPENTER_SFTP_PASSWORD` can be left unset when there is such a file.
@@ -31,9 +37,9 @@ All notable changes for users of the image are documented here. Versions follow
   user without an ID of their own.
 - A password of more than 256 bytes is refused. Before, nobody could log in with
   one.
-- **Breaking:** the start gives everything in `/home/<user>` to the user, and
-  not only what is in `data`. They can then change a folder that you mounted
-  there. A folder next to `data` stays as it is if you mount it with `:ro`.
+- **Breaking:** the start gives files of `root` to the user also next to `data`,
+  so that they can use a new volume at a path such as `/home/<user>/shared`.
+  Files of other owners stay as they are, and with `:ro` those of `root` do too.
 - **Breaking:** the group ID of the image's new group `sftpreadonly` is refused
   as `CARPENTER_SFTP_GID`. With it, every user could only read.
 - sshd accepts public keys. A client whose SSH agent holds many of them can fail

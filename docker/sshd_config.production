@@ -1,0 +1,14 @@
+# The configuration of production mode: sshd_config, with these settings
+# replaced. The first value of a setting wins, so they stand above the Include.
+
+# OpenSSH's own limits: failed logins block their address for a while
+PerSourcePenalties yes
+# A plain number refuses only beyond it, not at random from the 11th as the
+# default does
+MaxStartups 100
+# A login that does not finish holds one of these slots, by default for 120 s
+LoginGraceTime 30
+# A client that vanished is gone after about 3 minutes, not never
+ClientAliveInterval 60
+
+Include /etc/ssh/sshd_config

@@ -1,7 +1,8 @@
 # sftpserver
 
-An SFTP server in a container for integration tests, published by Carpenter
-Softworks under the MIT license. It runs OpenSSH on Alpine Linux.
+An SFTP server in a container, for integration tests and for production,
+published by Carpenter Softworks under the MIT license. It runs OpenSSH on
+Alpine Linux. Test mode is the default and has to stay as easy to use as it is.
 
 Read `docs/decisions.md` before proposing a design: it records what is settled
 and which alternatives were rejected. Record a new load-bearing decision there,
@@ -16,10 +17,12 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
   alone reads and writes `/etc/sftpserver/users`, and generates the account
   files and the authorized keys in `/run/sftpserver` from it. POSIX shell too.
 - `docker/sshd_config`: the server's configuration. Nothing changes it at
-  startup.
+  startup. `docker/sshd_config.production` has what differs in production mode,
+  and includes it.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
   `.dockerignore` excludes every file it does not name.
-- `deploy/`: the Compose file for users, with its example settings.
+- `deploy/`: the Compose files for users. `compose.yml` with its example
+  settings is for tests, `compose.production.yml` for production.
 - `tests/run.sh`: the integration tests. They start throwaway containers of
   the image on random loopback ports and remove them afterwards.
 
