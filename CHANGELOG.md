@@ -11,6 +11,8 @@ All notable changes for users of the image are documented here. Versions follow
   disables, enables and removes users and changes their passwords, without a
   restart.
 - Removing or disabling a user ends their open sessions.
+- Logins with public keys, which `sftp-user add-key` adds.
+- Several users can share a home, and a user can be read-only.
 - The users are kept in `/etc/sftpserver/users`, with hashed passwords. Mount a
   volume at `/etc/sftpserver` to keep them, or a folder with a file of your own.
 - `CARPENTER_SFTP_PASSWORD` can be left unset when there is such a file.
@@ -28,6 +30,11 @@ All notable changes for users of the image are documented here. Versions follow
   user without an ID of their own.
 - A password of more than 256 bytes is refused. Before, nobody could log in with
   one.
+- At the start, everything in `/home/<user>` is given to the user, and not only
+  what is in `data`.
+- sshd accepts public keys. A client whose SSH agent holds many of them can fail
+  with "Too many authentication failures" before it asks for the password. Turn
+  them off in the client with `-o PubkeyAuthentication=no`.
 - Files that cannot be given to their user at the start are reported in the log.
   They no longer keep the server from starting.
 - `/etc/passwd`, `/etc/shadow` and `/etc/group` are symlinks to generated files.

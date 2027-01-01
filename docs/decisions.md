@@ -17,14 +17,17 @@ requires that directory to belong to root.
 
 Decision: each login is locked into a home, several logins may use the same
 home, and any of them can be read-only. Logins share one UID by default, so that
-they can overwrite each other's files. A single folder is shared between two
-homes by mounting one Docker volume into both.
+they can overwrite each other's files, and the logins of one home must share it.
+A single folder is shared between two homes by mounting one Docker volume into
+both.
 
 Rejected:
 
 - **One tree for everyone, with group permissions per share.** It changes the
   paths of 1.0.0, shows each user the names of the others, and members could not
   overwrite each other's uploads, which arrive with mode `0644`.
+- **Different UIDs in one home, with the files given to the first of them.** The
+  others could then no longer change the files that they uploaded.
 - **Bind mounts made inside the container.** They need the capability
   `SYS_ADMIN`, which is far more than an SFTP server should have.
 

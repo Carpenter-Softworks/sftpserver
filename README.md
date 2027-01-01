@@ -1,8 +1,8 @@
 # Carpenter SFTP Server
 
 A small SFTP server in a container, for integration tests. It runs OpenSSH on
-Alpine Linux. Every user logs in with a password, is confined to their own
-directory and has no shell access.
+Alpine Linux. Every user logs in with a password or a public key, is confined to
+one directory and has no shell access.
 
 > **For testing only.** Failed logins are not rate-limited, so that tests with
 > wrong passwords don't lock out other clients. Don't expose it to an untrusted
@@ -56,15 +56,30 @@ docker exec -it sftpserver sftp-user add alice    # asks for the password
 docker exec sftpserver sftp-user list
 ```
 
-| Command                        | Effect                                                        |
-| ------------------------------ | ------------------------------------------------------------- |
-| `sftp-user list`               | Lists the users                                               |
-| `sftp-user add NAME [--uid N]` | Adds a user                                                   |
-| `sftp-user password NAME`      | Changes the password from the next login on                   |
-| `sftp-user disable NAME`       | Refuses logins and ends open sessions, but keeps the password |
-| `sftp-user enable NAME`        | Allows logins again                                           |
-| `sftp-user remove NAME`        | Removes the user and ends open sessions, but keeps the files  |
-| `sftp-user apply`              | Applies your own changes to the [users file](#the-users-file) |
+| Command                                 | Effect                                                        |
+| --------------------------------------- | ------------------------------------------------------------- |
+| `sftp-user list`                        | Lists the users                                               |
+| `sftp-user add NAME [OPTION...]`        | Adds a user                                                   |
+| `sftp-user set NAME OPTION...`          | Changes the options of a user                                 |
+| `sftp-user password NAME`               | Changes the password                                          |
+| `sftp-user add-key NAME`                | Adds [public keys](#public-keys)                              |
+| `sftp-user list-keys NAME`              | Lists the keys of a user                                      |
+| `sftp-user remove-key NAME FINGERPRINT` | Removes a key                                                 |
+| `sftp-user disable NAME`                | Refuses logins and ends open sessions, but keeps the user     |
+| `sftp-user enable NAME`                 | Allows logins again                                           |
+| `sftp-user remove NAME`                 | Removes the user and ends open sessions, but keeps the files  |
+| `sftp-user apply`                       | Applies your own changes to the [users file](#the-users-file) |
+
+| Option          | For          | Effect                                                     |
+| --------------- | ------------ | ---------------------------------------------------------- |
+| `--uid N`       | `add`        | The user ID that owns the uploads, in place of the default |
+| `--home HOME`   | `add`, `set` | Uses the home `/home/HOME`, which several users can share  |
+| `--read-only`   | `add`, `set` | Allows downloads only                                      |
+| `--read-write`  | `set`        | Allows uploads again                                       |
+| `--no-password` | `add`, `set` | Allows no login with a password                            |
+
+Only `disable` and `remove` end open sessions. Every other change applies from
+the next login on.
 
 In a script, `add` and `password` read the password from standard input:
 
@@ -74,13 +89,9 @@ echo 'changeit' | docker exec -i sftpserver sftp-user add bob
 
 A name has at most 32 characters: letters, digits, `_`, `.` and `-`, the last
 two not in front. `unknown` is reserved. A password has at most 256 bytes.
-`list` prints the columns `NAME`, `UID`, `PASSWORD` (`yes` or `no`) and `STATUS`
+`list` prints the columns `NAME`, `UID`, `HOME`, `ACCESS` (`read-write` or
+`read-only`), `PASSWORD` (`yes` or `no`), `KEYS` (how many) and `STATUS`
 (`enabled` or `disabled`).
-
-Each user has a home of their own, `/home/<user>`. All uploads belong to
-`CARPENTER_SFTP_UID`, except those of a user with a `--uid`. If you add a
-removed name again, the new user gets the files of the old one, with another
-user ID only after the next start.
 
 The exit status is `0` when the change is done, `1` when it was refused or
 failed, `2` for a wrong call, and `3` when the user is disabled but a session
@@ -95,6 +106,51 @@ user, but can disable them. Change the variable instead, or unset it once the
 If you change `CARPENTER_SFTP_USER`, the next start adds the new user. With the
 users file on a volume the old one stays, and can log in until you disable or
 remove them.
+
+### Public keys
+
+`add-key` reads public keys from standard input, one per line:
+
+```bash
+docker exec sftpserver sftp-user add backup --no-password
+docker exec -i sftpserver sftp-user add-key backup < ~/.ssh/id_ed25519.pub
+```
+
+A key starts with its type, such as `ssh-ed25519`. Options in front of it, such
+as `command=`, are refused. `list-keys` prints the fingerprint, type and comment
+of each key, and `remove-key` takes the fingerprint.
+
+### Homes and shared files
+
+A user has a home of their own, `/home/<user>`, unless you give them another
+with `--home`. Users with the same home see and change the same files:
+
+```bash
+docker exec -it sftpserver sftp-user add alice --home team
+docker exec -it sftpserver sftp-user add bob --home team --read-only
+```
+
+Uploads belong to `CARPENTER_SFTP_UID`, so that one user can overwrite the files
+of another. A user with a `--uid` of their own cannot share a home with users of
+another ID. Another home moves no files. If you add a removed name again, the
+new user gets the files in its home, with another user ID only after the next
+start.
+
+To share a single folder instead, mount one volume into several homes, next to
+`data`. With `:ro` a user can only read it, whatever their access is otherwise:
+
+```bash
+docker run -d --name sftpserver \
+  -p 127.0.0.1:2222:22 \
+  -v sftp-users:/etc/sftpserver -v sftp-homes:/home \
+  -v sftp-shared:/home/alice/shared -v sftp-shared:/home/bob/shared:ro \
+  -e CARPENTER_SFTP_PASSWORD='changeit' \
+  ghcr.io/carpenter-softworks/sftpserver:1
+```
+
+Never mount anything below a `data` folder. Its user can put a link in that
+place beforehand, and Docker then mounts the volume where the link leads, such
+as over the users file.
 
 ### The users file
 
@@ -112,9 +168,19 @@ user alice
 
 user backup
   uid 2000
+  key ssh-ed25519 AAAAC3... backup server
+  key ssh-ed25519 AAAAC3... new backup server
+
+user guest1
   password $6$...
+  home alice
+  readonly
   disabled
 ```
+
+`uid`, `password`, `home`, `readonly` and `disabled` can each stand once below a
+user, and `key` more than once. A user without `password` and `key` cannot log
+in.
 
 - **The password is a hash:** sha512 (`$6$`), sha256 (`$5$`) or bcrypt
   (`$2b$`). `openssl passwd -6` asks for a password and prints one. yescrypt
@@ -226,15 +292,11 @@ machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 | `sftp-users`     | `/etc/sftpserver`     | The [users file](#the-users-file)       |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
-At every start, everything in a user's `data` is given to that user's ID and the
-configured group ID, and `/home` and `/home/<user>` are given to `root`. Keep
+At every start, everything in a user's home is given to that user's ID and the
+configured group ID. Only `/home` and the home itself belong to `root`. Keep
 that in mind when you mount a folder of the host there. The log says when some
-files could not be changed. Stop a container before you start another one with
-the same volumes.
-
-Never mount anything below a `data` folder. Its user can put a link in that
-place beforehand, and Docker then mounts the volume where the link leads, such
-as over the users file.
+files could not be changed, which is no problem for a folder mounted with `:ro`.
+Stop a container before you start another one with the same volumes.
 
 The volume `sftp-data` follows `CARPENTER_SFTP_USER`, also when the password is
 unset. If you change that name, the files in it move to the new name, and the
@@ -285,7 +347,6 @@ OpenSSH, the algorithms they offer, and the text of the log.
 ## Limits
 
 - A read-only root filesystem (`docker run --read-only`) is not supported.
-- Users log in with a password. Public keys are not supported.
 - Nothing limits how much a user can upload. On a full disk `sftp-user` changes
   nothing, and the server may not start until you free some space.
 - The health check only confirms that sshd listens, not that a login works.
@@ -298,6 +359,10 @@ Check the container's health and logs:
 docker compose -f deploy/compose.yml ps
 docker compose -f deploy/compose.yml logs sftpserver
 ```
+
+If a client fails with "Too many authentication failures" before it asks for the
+password, its SSH agent holds many keys, and each one counts as an attempt. Turn
+them off with `sftp -o PubkeyAuthentication=no`.
 
 ## Development
 

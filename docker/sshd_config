@@ -1,5 +1,5 @@
-# Password logins for SFTP only, each confined to its home. What is missing here
-# has OpenSSH's default.
+# Password and public key logins for SFTP only, each confined to its home. What
+# is missing here has OpenSSH's default.
 
 HostKey /etc/ssh/keys/ssh_host_rsa_key
 HostKey /etc/ssh/keys/ssh_host_ecdsa_key
@@ -10,7 +10,9 @@ AllowGroups sftpusers
 PermitRootLogin no
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
-PubkeyAuthentication no
+PubkeyAuthentication yes
+# sftp-user writes the files, for the users who are not disabled
+AuthorizedKeysFile /run/sftpserver/current/keys/%u
 
 Subsystem sftp internal-sftp
 ForceCommand internal-sftp
@@ -24,3 +26,8 @@ MaxStartups 500
 PerSourcePenalties no
 UseDNS no
 PrintMotd no
+
+# Last, since all that follows belongs to it. The members get this command
+# instead of the one above, and it refuses every change.
+Match Group sftpreadonly
+    ForceCommand internal-sftp -R
