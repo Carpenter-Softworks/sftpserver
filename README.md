@@ -44,7 +44,8 @@ data](#stored-data).
 | `TZ`                      | `UTC`          | Timezone, such as `Europe/Berlin` |
 
 The password is required unless there is a [users file](#the-users-file). The
-image's own users, such as `root`, and their user IDs are refused.
+image's own users, such as `root`, and their user IDs are refused, and so is the
+group ID of the image's group `sftpreadonly`.
 
 ## Users
 
@@ -88,10 +89,10 @@ echo 'changeit' | docker exec -i sftpserver sftp-user add bob
 ```
 
 A name, of a user or of a home, has at most 32 characters: letters, digits, `_`,
-`.` and `-`, the last two not in front. `unknown` is reserved. A password has at
-most 256 bytes. `list` prints the columns `NAME`, `UID`, `HOME`, `ACCESS`
-(`read-write` or `read-only`), `PASSWORD` (`yes` or `no`), `KEYS` (how many) and
-`STATUS` (`enabled` or `disabled`).
+`.` and `-`, the last two not in front. No user can be called `unknown`. A
+password has at most 256 bytes. `list` prints the columns `NAME`, `UID`, `HOME`,
+`ACCESS` (`read-write` or `read-only`), `PASSWORD` (`yes` or `no`), `KEYS` (how
+many) and `STATUS` (`enabled` or `disabled`).
 
 The exit status is `0` when the change is done, `1` when it was refused or
 failed, `2` for a wrong call, and `3` when the user is disabled but a session
@@ -135,25 +136,31 @@ They must have the same user ID. `set --home` moves no files: the user sees what
 is in the new home, and the old files stay where they are. A new user gets what
 is already in their home: the files of a removed user with that name, or here,
 with the name `team`, those of alice and bob. If such files belong to another
-user ID, restart the container. Only a start gives existing files to a user.
+user ID, restart the container. Only a start gives such files to the user.
 
 To share a single folder instead, mount one volume into several homes, next to
-`data`. In a home where it has `:ro`, nobody can change it:
+`data`. In a home where it has `:ro`, nobody can change it. Volumes can only be
+added to a new container, so keep the users and the homes in volumes too:
 
 ```bash
-docker run ... \
+docker run -d --name sftpserver \
+  -p 127.0.0.1:2222:22 \
+  -v sftp-users:/etc/sftpserver -v sftp-homes:/home \
   -v sftp-shared:/home/team/shared \
-  -v sftp-shared:/home/backup/shared:ro
+  -v sftp-shared:/home/backup/shared:ro \
+  -e CARPENTER_SFTP_PASSWORD='changeit' \
+  ghcr.io/carpenter-softworks/sftpserver:1
 ```
 
-Users who can write to it need the same user ID. If it holds files already,
-restart the container after you have added its users. `data` itself cannot have
-`:ro`. Use `--read-only` for that.
+All users in whose home it has no `:ro` need the same user ID, read-only ones
+too, because every start gives it to them. If it holds files already, restart
+the container after you have added its users. A home itself and its `data`
+cannot have `:ro`. Use `--read-only` for that.
 
-**Never mount a folder that users can or could write to as a home, and never
-mount anything below one.** The names in it can be a trap. With a link, a user
-sends the next volume to another place, such as over the users file. In a home,
-they can make sshd run a program of theirs.
+**Never mount anything below `data` or below a shared folder, and never mount a
+folder that users could write to as a home.** The names in it can be a trap.
+With a link, a user sends the next volume to another place, such as over the
+users file. In a home, they can make sshd run a program of theirs.
 
 ### The users file
 
@@ -190,8 +197,8 @@ in.
   (`$y$`), the default of Debian and others, does not work on Alpine.
 - **After a change of your own,** run `sftp-user apply` or restart the
   container. Both name the lines with mistakes: `apply` then changes nothing,
-  and the server does not start. Only `sftp-user list-keys NAME` finds a key
-  that is cut off.
+  and the server does not start. They can miss a key that is cut off, which
+  `sftp-user list-keys NAME` finds.
 - **Before you change a `uid` or delete a user by hand,** disable the user with
   `sftp-user disable NAME`. Otherwise their open sessions go on until the
   container restarts. The next start gives existing files to a new `uid`.
@@ -293,21 +300,21 @@ machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 
 | Volume           | Path in the container | Contents                                |
 | ---------------- | --------------------- | --------------------------------------- |
-| `sftp-data`      | `/home/<user>/data`   | Files in the home of the first user     |
+| `sftp-data`      | `/home/<user>/data`   | Files in the home of that name          |
 | `sftp-homes`     | `/home`               | Files in all other homes                |
 | `sftp-users`     | `/etc/sftpserver`     | The [users file](#the-users-file)       |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
 At every start, everything in a home is given to the ID of its users and the
 configured group ID. Only `/home` and the home itself belong to `root`. Keep
-that in mind when you mount a folder of the host there. Mount it with `:ro` to
-keep it as it is. The log then says that some files could not be changed, which
-does not matter as long as the user can read them.
+that in mind when you mount a folder of the host there. A folder next to `data`
+stays as it is if you mount it with `:ro`. The log then says that some files
+could not be changed, which does not matter as long as the user can read them.
 Stop a container before you start another one with the same volumes.
 
-The volume `sftp-data` follows `CARPENTER_SFTP_USER`, also when the password is
-unset. If you change that name, the files in it move to the new name, and the
-old user finds an empty folder.
+`<user>` is the value of `CARPENTER_SFTP_USER`, and `sftp-data` follows it, also
+when the password is unset. If you change that name, the files in it move to the
+new name, and the old user finds an empty folder.
 
 The volumes survive restarts and upgrades. To start over with no files, no added
 users and new host keys:
@@ -342,11 +349,11 @@ use:
 
 - the environment variables and their defaults
 - port 22 in the container
-- the volume paths `/home`, `/home/<user>/data`, other folders in
-  `/home/<user>`, `/etc/sftpserver` and `/etc/ssh/keys`
+- the volume paths `/home`, `data` and other folders in a home,
+  `/etc/sftpserver` and `/etc/ssh/keys`
 - the format of the users file
-- the calls of `sftp-user`, their exit status, and the output of `list` and
-  `list-keys`
+- the calls of `sftp-user`, their exit status, and the output of `list`,
+  `list-keys` and `add-key`
 - what the image tags mean
 
 Everything else can change in any version, such as the versions of Alpine and

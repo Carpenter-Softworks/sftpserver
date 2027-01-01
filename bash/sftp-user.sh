@@ -1,6 +1,6 @@
 #!/bin/sh
-# Manages the users in /etc/sftpserver/users and renders the account files from
-# it. Installed as sftp-user; runs under BusyBox sh.
+# Manages the users in /etc/sftpserver/users and renders the account files and
+# the authorized keys from it. Installed as sftp-user; runs under BusyBox sh.
 set -e
 umask 022
 
@@ -329,9 +329,9 @@ own_folder() {
 # users may be logged in: see the entrypoint.
 prepare_homes() {
     homes=$(parse homes "$1" "${2-}")
-    [ -z "$homes" ] || own_folder /home 0:0
+    [ -n "$homes" ] || return 0
+    own_folder /home 0:0
     while read -r home uid; do
-        [ -n "$home" ] || continue
         own_folder "/home/$home" 0:0
         own_folder "/home/$home/data" "$uid:$SFTP_GID"
         # A new volume next to data is root's, and a user added at runtime could
@@ -351,8 +351,8 @@ add_members() {
     printf '%s\n' "$text" >"$generation/group"
 }
 
-# render FILE: builds a complete set of account files in a new directory, and a
-# link to it
+# render FILE: builds a complete set of account files and authorized keys in a
+# new directory, and a link to it
 render() {
     # sshd counts the primary group of a user as well
     [ "$(sed -n 's/^sftpreadonly:[^:]*:\([0-9]*\):.*/\1/p' "$pristine/group")" -ne "$SFTP_GID" ] ||
@@ -530,23 +530,24 @@ dropped() {
 # wrong call, which covers repeated and contradicting options.
 read_options() {
     while [ $# -gt 0 ]; do
-        new=
         case $verb$1 in
         add--uid | add--home | set--home)
             # No value starts like an option, so one here means it is missing
             case ${2-} in '' | --*) usage ;; esac
             directive=${1#--}
-            new="  $directive $2"
+            add_line "  $directive $2"
             shift
             ;;
-        add--read-only | set--read-only) directive='readonly' new='  readonly' ;;
+        add--read-only | set--read-only)
+            directive='readonly'
+            add_line '  readonly'
+            ;;
         set--read-write) directive='readonly' ;;
         add--no-password | set--no-password) directive=password ;;
         *) usage ;;
         esac
         ! dropped "$directive" || usage
         drop="$drop $directive"
-        [ -z "$new" ] || add_line "$new"
         shift
     done
 }
@@ -623,7 +624,7 @@ password)
 add-key)
     # Read before the lock, which must not wait for a terminal. SFTP_TEXT is one
     # environment variable, which Linux limits to 128 KiB; above that, good keys
-    # were reported as bad. The dot keeps trailing newlines, as for a password.
+    # would be reported as bad. The dot keeps trailing newlines, as for a password.
     input=$(head -c 65537 && echo .)
     input=${input%.}
     [ "$(printf '%s' "$input" | wc -c)" -le 65536 ] || die "the input is longer than 64 KiB"

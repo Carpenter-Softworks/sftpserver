@@ -34,9 +34,9 @@ fi
 sftp-user apply
 table=$(sftp-user list)
 
-# A mounted volume can hold files of other owners. This is the only time to
-# change that: a user who is logged in could swap a folder for a link while root
-# walks through it. -h changes a symlink itself and not its target. A failure is
+# A mounted volume can hold files of other owners. This is the only time to walk
+# through all of it: a user who is logged in could swap a folder for a link while
+# root is there. -h changes a symlink itself and not its target. A failure is
 # only reported, or a user could keep the server from starting, such as with a
 # path that is too long.
 gid=${CARPENTER_SFTP_GID:-1000}

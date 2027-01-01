@@ -34,8 +34,9 @@ Rejected:
   `SYS_ADMIN`, which is far more than an SFTP server should have.
 
 Consequences: the paths of 1.0.0 stay as they are. Files do not show which login
-uploaded them, since the logins of one home share a UID. Users who write to a
-shared folder need the same UID too, but nothing can check that.
+uploaded them, since the logins of one home share a UID. The users of a
+shared folder need the same UID too, except where it is mounted read-only, but
+nothing can check that.
 
 ## ADR-2: The web GUI is a second image, on Quarkus and Qute
 

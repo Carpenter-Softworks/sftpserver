@@ -534,8 +534,9 @@ case_ownership() {
     [[ -z $wrong ]] || fail "not owned by 4242:4343:"$'\n'"$wrong"
 }
 
-# The start gives everything in a home to its user, and nothing else may: while
-# somebody is logged in, root could be led elsewhere through a swapped folder
+# The start gives everything in a home to its user, and nothing else may walk
+# through it: while somebody is logged in, root could be led elsewhere through a
+# swapped folder
 case_ownership_running() {
     local c=$RUN_ID-ownership_running owner
     server ownership_running
@@ -911,6 +912,8 @@ case_users_readonly() {
     # There is nothing to save for a user who is disabled already
     sftp_user 0 "$c-folder" disable dave
     sftp_user 1 "$c-folder" disable bob
+    sftp_user 1 "$c-folder" add-key bob <<<"$SK"
+    [[ -z $OUTPUT ]] || fail "add-key prints a key that it did not add"
 
     run_bare users_readonly-file -v "$TMP/$c.users:/etc/sftpserver/users"
     wait_ready "$c-file"
@@ -1611,6 +1614,10 @@ put $TMP/$c.up data/of-bob
 EOF
     sftp_user 0 "$c" set bob --read-only
     LOGIN=bob PASSWORD=bob-secret sftp_refused "$c" '/data/.*: Permission denied' "rm data/of-bob"
+
+    # Who is in neither group, or not yet known to be, can only read
+    out=$(docker exec "$c" /usr/sbin/sshd -T -C user=nobody-here,host=x,addr=127.0.0.1)
+    grep -qix 'forcecommand internal-sftp -R' <<<"$out" || fail "read-only is not the default"
 
     # An exec request, and a shell request
     for command in id ''; do

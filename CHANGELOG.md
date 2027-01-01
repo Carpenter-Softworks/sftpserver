@@ -33,7 +33,9 @@ All notable changes for users of the image are documented here. Versions follow
   one.
 - **Breaking:** the start gives everything in `/home/<user>` to the user, and
   not only what is in `data`. They can then change a folder that you mounted
-  there. Mount it with `:ro` to keep it as it is.
+  there. A folder next to `data` stays as it is if you mount it with `:ro`.
+- **Breaking:** the group ID of the image's new group `sftpreadonly` is refused
+  as `CARPENTER_SFTP_GID`. With it, every user could only read.
 - sshd accepts public keys. A client whose SSH agent holds many of them can fail
   with "Too many authentication failures" before it asks for the password. Turn
   them off in the client with `-o PubkeyAuthentication=no`.
