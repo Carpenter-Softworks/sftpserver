@@ -1,0 +1,3 @@
+# A checkout on Windows must not put CRLF into the files the image runs.
+* text=auto eol=lf
+devkitw linguist-vendored

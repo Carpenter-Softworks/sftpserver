@@ -1,0 +1,22 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Renovate proposes only the devkit bump, read from devkit's GitHub mirror: version and commit in devkit.toml, together.",
+    "A release is proposed at once: devkit applies its own 24-hour rule to what it pins, and devkitw verifies its signed tags.",
+    "Copying a changed devkitw stays by hand on the bump's PR: lint-devkitw fails until it is done."
+  ],
+  "enabledManagers": ["custom.regex"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "devkit pin: the tag and the commit it peels to, in devkit.toml",
+      "managerFilePatterns": ["/^devkit\\.toml$/"],
+      "matchStrings": [
+        "version = \"(?<currentValue>v[^\"]+)\"[^\\[]*?commit = \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "depNameTemplate": "devkit",
+      "packageNameTemplate": "gregor-dietrich/devkit",
+      "datasourceTemplate": "github-tags"
+    }
+  ]
+}

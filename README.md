@@ -1,17 +1,22 @@
 # Carpenter SFTP Server
 
-A small SFTP server in a container, for integration tests. It runs OpenSSH on Alpine Linux with one password-authenticated user, who is confined to their own directory and has no shell access.
+A small SFTP server in a container, for integration tests. It runs OpenSSH on
+Alpine Linux with one password-authenticated user, who is confined to their own
+directory and has no shell access.
 
-> **For testing only.** Failed logins are not rate-limited, so that tests with wrong passwords don't lock out other clients. Don't expose it to an untrusted network.
+> **For testing only.** Failed logins are not rate-limited, so that tests with
+> wrong passwords don't lock out other clients. Don't expose it to an untrusted
+> network.
 
 ## Quick start
 
-You need Docker with the Compose plugin. Run these from the repository root:
+You need Docker with the Compose plugin, and `make` to build the image. Run
+these from the repository root:
 
 ```bash
-./build.sh
+make build
 cp deploy/.env.example deploy/.env    # then set a password in deploy/.env
-docker compose -f deploy/compose.yml up -d
+VERSION=dev docker compose -f deploy/compose.yml up -d
 ```
 
 Connect with the username and password from `deploy/.env`:
@@ -37,11 +42,13 @@ Set these in `deploy/.env`:
 | `CARPENTER_SFTP_UID`      | `1000`         | User ID that owns uploaded files            |
 | `CARPENTER_SFTP_GID`      | `1000`         | Group ID that owns uploaded files           |
 | `CARPENTER_SFTP_TIMEZONE` | `UTC`          | Container timezone, such as `Europe/Berlin` |
-| `VERSION`                 | `latest`       | Image tag to run                            |
+| `VERSION`                 | `latest`       | Image tag to run; `make build` makes `dev`  |
 
-Put the password in single quotes. Otherwise Compose treats `$` as the start of a variable and cuts the password short.
+Put the password in single quotes. Otherwise Compose treats `$` as the start of
+a variable and cuts the password short.
 
-Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
+Run `docker compose -f deploy/compose.yml up -d` again to apply changes, with
+`VERSION=dev` in front or in `deploy/.env`.
 
 ## Connecting
 
@@ -50,7 +57,8 @@ Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
 | The host                                    | `localhost:2222` |
 | Another service in the same Compose network | `sftpserver:22`  |
 
-Port 2222 is published on `127.0.0.1` only. To accept connections from other machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
+Port 2222 is published on `127.0.0.1` only. To accept connections from other
+machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 
 ## Stored data
 
@@ -59,13 +67,15 @@ Port 2222 is published on `127.0.0.1` only. To accept connections from other mac
 | `sftp-data`      | `/home/<user>/data`   | Uploaded files                          |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
-Both survive restarts and upgrades. To start over with no files and new host keys:
+Both survive restarts and upgrades. To start over with no files and new host
+keys:
 
 ```bash
 docker compose -f deploy/compose.yml down -v
 ```
 
-SSH clients will then warn that the host key has changed. Remove the old entry with:
+SSH clients will then warn that the host key has changed. Remove the old entry
+with:
 
 ```bash
 ssh-keygen -R '[localhost]:2222'
@@ -73,7 +83,8 @@ ssh-keygen -R '[localhost]:2222'
 
 ## Running without Compose
 
-The defaults above come from `deploy/compose.yml`, so a plain `docker run` needs every value:
+The defaults above come from `deploy/compose.yml`, so a plain `docker run` needs
+every value:
 
 ```bash
 docker run -d --name sftpserver \
@@ -82,10 +93,11 @@ docker run -d --name sftpserver \
   -e CARPENTER_SFTP_PASSWORD='changeit' \
   -e CARPENTER_SFTP_UID=1000 \
   -e CARPENTER_SFTP_GID=1000 \
-  carpenter-softworks/sftpserver:latest
+  ghcr.io/carpenter-softworks/sftpserver:dev
 ```
 
-Without volumes, files and host keys are lost when the container is removed. The timezone variable here is `TZ`.
+Without volumes, files and host keys are lost when the container is removed. The
+timezone variable here is `TZ`.
 
 ## Troubleshooting
 
@@ -96,4 +108,5 @@ docker compose -f deploy/compose.yml ps
 docker compose -f deploy/compose.yml logs sftpserver
 ```
 
-The health check only confirms that the SSH port is open, not that a login works.
+The health check only confirms that the SSH port is open, not that a login
+works.
