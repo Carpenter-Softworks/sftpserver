@@ -1,8 +1,21 @@
 # Carpenter SFTP Server
 
-An SFTP server in a container, for integration tests and for production. It runs
-OpenSSH on Alpine Linux. Every user logs in with a password or a public key, is
-confined to one directory and has no shell access.
+An SFTP server in a container, to exchange files with people and programs. It
+runs OpenSSH on Alpine Linux, in production or in integration tests.
+
+- **Every user is confined** to one directory, has no shell access, and logs in
+  with a password or a public key.
+- **Users are managed while the server runs.** [`sftp-user`](#users) adds,
+  changes, disables and removes them without a restart.
+- **Users can share files,** and each of them can be limited to downloads.
+- **[Production mode](#in-production)** slows down password guessing, and does
+  not start if files, users or host keys would be lost with the container.
+- **[Test mode](#in-tests)** needs only a password, is ready after about a
+  second and does not lock out tests that use wrong passwords.
+- **Images for amd64 and arm64** follow [semantic versioning](#versions), and
+  come with an SBOM and build provenance.
+
+## Modes
 
 > **Test mode is the default.** It does not limit failed logins, so that tests
 > with wrong passwords don't lock out other clients. For a server that stays up
@@ -18,6 +31,85 @@ confined to one directory and has no shell access.
 | First user             | from variables or a users file | with `sftp-user` or a users file |
 | Volumes                | optional                       | required                         |
 | Compose file           | `deploy/compose.yml`           | `deploy/compose.production.yml`  |
+
+## In production
+
+`deploy/compose.production.yml` starts the server in production mode, on port
+2222 of all IPv4 addresses. It needs no settings. Clone the repository, start
+the server and add a user with a public key:
+
+```bash
+git clone https://github.com/Carpenter-Softworks/sftpserver.git
+cd sftpserver
+docker compose -f deploy/compose.production.yml up -d --wait
+docker compose -f deploy/compose.production.yml exec sftpserver \
+  sftp-user add alice --no-password
+docker compose -f deploy/compose.production.yml exec -T sftpserver \
+  sftp-user add-key alice < alice.pub
+```
+
+[Users](#users) has the other commands. Users land in `/`, which is read-only,
+and upload into `data/`. Give them the fingerprint of the host key, so that they
+can compare it when they connect for the first time:
+
+```bash
+docker compose -f deploy/compose.production.yml exec sftpserver \
+  ssh-keygen -lf /etc/ssh/keys/ssh_host_ed25519_key.pub
+```
+
+The file also makes the root filesystem read-only, takes every capability from
+the container that the server does not need, and limits the processes and the
+log. Without Compose, take over all of its options, and check that the log says
+`Production mode:`.
+
+In production mode the server does not start:
+
+- **with `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`.** They create a
+  user for tests, whose password everyone who can inspect the container can
+  read.
+- **without volumes** at `/home`, `/etc/sftpserver` and `/etc/ssh/keys`. The
+  files, the users and the host keys would be lost with the container. Use named
+  volumes or folders of the host.
+
+### Failed logins
+
+After four failed connections in a row, sshd refuses the address for about 20
+seconds, and after many at once for a few minutes. Connections on which nobody
+logs in within 30 seconds count too.
+
+- **Use keys, or long random passwords.** The limit slows down guessing, but
+  still leaves about one guess a second to each address.
+- **Check that the server sees the addresses of your clients.** Log in from two
+  machines and look for `Accepted` in the log. If both have the same address,
+  something in between replaces it, such as Docker Desktop or a proxy. The
+  failed logins of one client then lock out all of them.
+- **Publish the port on an IPv4 address,** as the Compose file does. Clients
+  that come over IPv6 would all have the address of Docker's own proxy.
+- **Limit who can reach the port,** if you know where your clients are. Many
+  addresses together can still take all logins in progress. A firewall such as
+  ufw does not protect a port that Docker publishes: see [Docker's
+  documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/).
+
+### What it does not do
+
+- **Log file transfers.** The log has the logins, and the fingerprint of the key
+  that was used. The Compose file keeps the last 50 MB, and an update starts a
+  new log. Let Docker send it elsewhere if you need it for longer.
+- **Limit what one user takes:** see [Limits](#limits).
+- **Check what users upload.** Programs that read the files should mount the
+  volume with `:ro` and not follow links in it. A user can make links to any
+  path.
+- **Update itself.** Only the latest version gets fixes, also those of OpenSSH
+  and Alpine. Pull it and start the container again, with every `-f` file that
+  you use:
+
+```bash
+docker compose -f deploy/compose.production.yml pull
+docker compose -f deploy/compose.production.yml up -d
+```
+
+After a new major version, change the image tag in the file too. The
+[changelog](CHANGELOG.md) says what breaks.
 
 ## In tests
 
@@ -121,82 +213,6 @@ Run `docker compose -f deploy/compose.yml up -d` again to apply changes.
 Port 2222 is published on `127.0.0.1` only. For tests from other machines in a
 network that you trust, change the port mapping in `deploy/compose.yml` to
 `2222:22`. For anything else, use [production mode](#in-production).
-
-## In production
-
-`deploy/compose.production.yml` starts the server in production mode, on port
-2222 of all IPv4 addresses. It needs no settings. From the repository root:
-
-```bash
-docker compose -f deploy/compose.production.yml up -d --wait
-docker compose -f deploy/compose.production.yml exec sftpserver \
-  sftp-user add alice --no-password
-docker compose -f deploy/compose.production.yml exec -T sftpserver \
-  sftp-user add-key alice < alice.pub
-```
-
-[Users](#users) has the other commands. Users land in `/`, which is read-only,
-and upload into `data/`. Give them the fingerprint of the host key, so that they
-can compare it when they connect for the first time:
-
-```bash
-docker compose -f deploy/compose.production.yml exec sftpserver \
-  ssh-keygen -lf /etc/ssh/keys/ssh_host_ed25519_key.pub
-```
-
-The file also makes the root filesystem read-only, takes every capability from
-the container that the server does not need, and limits the processes and the
-log. Without Compose, take over all of its options, and check that the log says
-`Production mode:`.
-
-In production mode the server does not start:
-
-- **with `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`.** They create a
-  user for tests, whose password everyone who can inspect the container can
-  read.
-- **without volumes** at `/home`, `/etc/sftpserver` and `/etc/ssh/keys`. The
-  files, the users and the host keys would be lost with the container. Use named
-  volumes or folders of the host.
-
-### Failed logins
-
-After four failed connections in a row, sshd refuses the address for about 20
-seconds, and after many at once for a few minutes. Connections on which nobody
-logs in within 30 seconds count too.
-
-- **Use keys, or long random passwords.** The limit slows down guessing, but
-  still leaves about one guess a second to each address.
-- **Check that the server sees the addresses of your clients.** Log in from two
-  machines and look for `Accepted` in the log. If both have the same address,
-  something in between replaces it, such as Docker Desktop or a proxy. The
-  failed logins of one client then lock out all of them.
-- **Publish the port on an IPv4 address,** as the Compose file does. Clients
-  that come over IPv6 would all have the address of Docker's own proxy.
-- **Limit who can reach the port,** if you know where your clients are. Many
-  addresses together can still take all logins in progress. A firewall such as
-  ufw does not protect a port that Docker publishes: see [Docker's
-  documentation](https://docs.docker.com/engine/network/packet-filtering-firewalls/).
-
-### What it does not do
-
-- **Log file transfers.** The log has the logins, and the fingerprint of the key
-  that was used. The Compose file keeps the last 50 MB, and an update starts a
-  new log. Let Docker send it elsewhere if you need it for longer.
-- **Limit what one user takes:** see [Limits](#limits).
-- **Check what users upload.** Programs that read the files should mount the
-  volume with `:ro` and not follow links in it. A user can make links to any
-  path.
-- **Update itself.** Only the latest version gets fixes, also those of OpenSSH
-  and Alpine. Pull it and start the container again, with every `-f` file that
-  you use:
-
-```bash
-docker compose -f deploy/compose.production.yml pull
-docker compose -f deploy/compose.production.yml up -d
-```
-
-After a new major version, change the image tag in the file too. The
-[changelog](CHANGELOG.md) says what breaks.
 
 ## Users
 
