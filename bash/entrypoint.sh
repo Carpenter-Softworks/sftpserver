@@ -34,18 +34,19 @@ fi
 sftp-user apply
 table=$(sftp-user list)
 
-# A mounted volume can hold files of other owners. This is the only time to
-# change that: a user who is logged in could swap a folder for a link while root
-# walks through it. -h changes a symlink itself and not its target. A failure is
+# A mounted volume can hold files of other owners. This is the only time to walk
+# through all of it: a user who is logged in could swap a folder for a link while
+# root is there. -h changes a symlink itself and not its target. A failure is
 # only reported, or a user could keep the server from starting, such as with a
 # path that is too long.
 gid=${CARPENTER_SFTP_GID:-1000}
-printf '%s\n' "$table" | sed 1d | while read -r name uid _; do
-    data=/home/$name/data
+# All of a home, since a shared folder can be mounted next to data; the home
+# itself stays root's. Once for each: its users have the same user ID.
+printf '%s\n' "$table" | awk 'NR > 1 && !seen[$3]++ { print $3, $2 }' | while read -r home uid; do
     # The exit status misses a failure in all but the last batch of files. The
     # messages are only counted, because they hold names that users chose.
-    failures=$(find "$data" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>&1 | wc -l)
-    [ "$failures" -eq 0 ] || echo "Some files in $data could not be given to $uid:$gid" >&2
+    failures=$(find "/home/$home" -mindepth 1 \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} + 2>&1 | wc -l)
+    [ "$failures" -eq 0 ] || echo "Some files in /home/$home could not be given to $uid:$gid" >&2
 done
 
 # Generate missing host keys; mount a volume here to keep them across containers
@@ -55,5 +56,5 @@ for type in rsa ecdsa ed25519; do
     [ -f "$key" ] || ssh-keygen -q -t "$type" -N '' -f "$key"
 done
 
-echo "Starting sshd for:$(printf '%s\n' "$table" | awk '$4 == "enabled" { printf " %s", $1 }')"
+echo "Starting sshd for:$(printf '%s\n' "$table" | awk '$NF == "enabled" { printf " %s", $1 }')"
 exec /usr/sbin/sshd -D -e
