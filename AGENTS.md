@@ -61,9 +61,9 @@ first: it moves no other tag. After the very first push, somebody with admin
 rights checks that the package is public and linked to the repository.
 
 `.github/workflows/scan.yml` scans the released image every day. It opens an
-issue when a patch release is due, and another one when `main` had no commit for
-45 days, because GitHub stops scheduled workflows after 60 days without
-activity. A red run means that the scan itself is broken.
+issue when a new release is due, and another one when `main` has had no commit
+for 45 days, because GitHub stops scheduled workflows after 60 days without
+activity. A red run means that the scan or its report failed.
 
 ## Rules
 

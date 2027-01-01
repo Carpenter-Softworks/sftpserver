@@ -38,10 +38,11 @@ lint-workflows: ## check the GitHub workflows with actionlint and zizmor
 	@$(LINT_RUN) $(call gate_image,actionlint) .github/workflows/*.yml
 	@$(LINT_RUN) $(call gate_image,zizmor) --offline .github/workflows/*.yml .github/dependabot.yml
 
-# No dependency on build: CI scans published images too. Trivy reads a saved
-# archive, so that it never gets the Docker socket.
 # The daily scan replaces these to get a report and exit 0 on findings.
 SCAN_FLAGS := --exit-code 1
+
+# No dependency on build: CI scans published images too. Trivy reads a saved
+# archive, so that it never gets the Docker socket.
 scan: ## scan the local image for fixable HIGH and CRITICAL vulnerabilities
 	@set -e; dir=$$(mktemp -d); trap 'rm -f "$$dir/image.tar"; rmdir "$$dir"' EXIT; \
 	docker save -o "$$dir/image.tar" "$(IMAGE)"; \

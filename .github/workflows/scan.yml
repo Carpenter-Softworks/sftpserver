@@ -1,8 +1,8 @@
 # Scans the released image every day, since new vulnerabilities become known
-# after a release. Findings open an issue: a patch release is due, and a new
-# build takes the current Alpine packages. A red run means that the scan itself
-# is broken. Only amd64 is scanned: one build makes both images with the same
-# packages.
+# after a release. Findings open an issue: a new release is due, and its build
+# takes the current Alpine packages. Another issue warns before GitHub stops the
+# schedule. A red run means that the scan or its report failed. Only amd64 is
+# scanned: one build makes both images with the same packages.
 name: Scan the released image
 
 on:
@@ -12,15 +12,6 @@ on:
 
 permissions:
   contents: read
-
-# Two runs at once could open the same issue twice.
-concurrency:
-  group: scan
-  cancel-in-progress: false
-
-defaults:
-  run:
-    shell: bash # with -e and pipefail
 
 env:
   IMAGE: ghcr.io/carpenter-softworks/sftpserver:latest
@@ -38,16 +29,15 @@ jobs:
         with:
           persist-credentials: false
       - run: docker pull "$IMAGE"
-      # Findings exit 0, so that only a broken scan fails.
       - name: Scan the image
         id: scan
         run: |
           make -s scan IMAGE="$IMAGE" SCAN_FLAGS="--exit-code 0 --format json" >"$RUNNER_TEMP/scan.json"
-          # No '?' after .Results: without it the scan looked at nothing.
-          # -e fails on an empty file.
+          # A report without .Results has to fail: the scan looked at nothing. So
+          # does an empty file, because of jq's -e.
           findings=$(jq -ce '[.Results[].Vulnerabilities[]?
-            | [.PkgName, .VulnerabilityID, .Severity, .InstalledVersion, .FixedVersion]]
-            | unique' "$RUNNER_TEMP/scan.json")
+            | [.PkgName, .VulnerabilityID, .Severity, .InstalledVersion, .FixedVersion]]' \
+            "$RUNNER_TEMP/scan.json")
           echo "findings=$findings" | tee -a "$GITHUB_OUTPUT"
 
   # No third-party actions here: this job holds a token that can write.
@@ -64,43 +54,43 @@ jobs:
       - name: Open issues
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           FINDINGS: ${{ needs.scan.outputs.findings }}
         run: |
           # Anybody can open an issue with the same title, so only those of the
-          # workflow count.
+          # workflow count. Two runs at once can open it twice: a concurrency group
+          # would prevent that, but another workflow could use its name and cancel
+          # the scan.
           open_issue() { # <title> <body>
             local titles
-            titles=$(gh api --paginate \
-              "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-              --jq '.[].title')
-            grep -qxF -- "$1" <<<"$titles" || gh issue create --title "$1" --body "$2"
+            titles=$(gh api --jq '.[].title' \
+              "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D")
+            grep -qxF -- "$1" <<<"$titles" ||
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$1" --body "$2"
           }
 
-          # Nothing from the scanner can format text or mention people.
-          rows=$(jq -r '.[] | map(gsub("[^A-Za-z0-9._:+~-]"; "")) | "| \(join(" | ")) |"' <<<"$FINDINGS")
+          # Filtered and in code spans, text from the scanner cannot format anything
+          # or mention people.
+          rows=$(jq -r '.[] | map("`\(gsub("[^A-Za-z0-9._:+~-]"; ""))`") | "| \(join(" | ")) |"' <<<"$FINDINGS")
           if [[ -n $rows ]]; then
-            open_issue "Release a patch: the published image has fixable vulnerabilities" \
-              "The daily scan found vulnerabilities in \`$IMAGE\` that Alpine has already fixed. A new build takes the current packages, so a patch release is due.
+            open_issue "A new release is due: the image has fixable vulnerabilities" \
+              "The daily scan found vulnerabilities in \`$IMAGE\` that Alpine has already fixed. A new build takes the current packages.
 
           | Package | Vulnerability | Severity | Installed | Fixed in |
           | --- | --- | --- | --- | --- |
           $rows
 
-          Found by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Later scans add nothing here while this issue is open; their findings are in the log of each run.
+          Found by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
-          Close this issue after the release."
+          Close this issue after the release. While it is open, later findings are only in the log of each run."
           fi
 
-          committed=$(gh api "repos/$GH_REPO/commits/HEAD" --jq .commit.committer.date)
-          age=$((($(date +%s) - $(date -d "$committed" +%s)) / 86400))
+          day=$(gh api "repos/$GITHUB_REPOSITORY/commits/HEAD" --jq '.commit.committer.date[:10]')
+          age=$((($(date +%s) - $(date -ud "$day" +%s)) / 86400))
           if ((age >= 45)); then
-            day=${committed%T*}
             open_issue "The daily scan is about to stop: no commit on main for 45 days" \
-              "GitHub stops scheduled workflows after 60 days without activity in the repository. The last commit on \`main\` is from $day, so the daily scan of the released image can stop on $(date -u -d "$day + 60 days" +%F).
+              "GitHub stops scheduled workflows after 60 days without activity in the repository. The last commit on \`main\` is from $day, so the daily scan of the released image can stop from $(date -ud "$day + 60 days" +%F) on.
 
-          - Before that date, merge something into \`main\`, such as a waiting update pull request.
-          - After that date, open [the workflow's page]($GITHUB_SERVER_URL/$GH_REPO/actions/workflows/scan.yml) and choose **Enable workflow** if it is offered.
+          Merge something into \`main\`, such as a waiting update pull request. If the scan has already stopped, also choose **Enable workflow** on [the workflow's page]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/scan.yml).
 
-          Close this issue after that."
+          Close this issue after the merge. While it is open, no new warning comes."
           fi
