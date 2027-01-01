@@ -12,15 +12,23 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 
 - `bash/entrypoint.sh`: creates the user at startup and starts sshd. It runs
   under BusyBox `sh`, so it is POSIX shell, not bash.
+- `docker/sshd_config`: the server's configuration. Nothing changes it at
+  startup.
 - `docker/Dockerfile`: the image. The build context is the repository root, and
   `.dockerignore` excludes every file it does not name.
 - `deploy/`: the Compose file for users, with its example settings.
+- `tests/run.sh`: the integration tests. They start throwaway containers of
+  the image on random loopback ports and remove them afterwards.
 
 ## Gates
 
 - `make lint-repo`: the repository gates (`devkitw`, pins, decisions log,
   secrets, Markdown). Run it before every commit. It needs Node and npm.
-- `make test`: builds the image.
+- `make test`: builds the image and runs the integration tests. It needs
+  Docker with Compose and an OpenSSH client, 8.4 or later. To run single cases,
+  name them after `make build`: `tests/run.sh login_ok restart`. `IMAGE`
+  selects another image; the Compose cases need it to be a tag of
+  `ghcr.io/carpenter-softworks/sftpserver`.
 - `make gate`: both. Run it before a push. `make hooks` installs it as a push
   hook, once per clone and after each devkit bump.
 

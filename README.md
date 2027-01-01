@@ -44,6 +44,8 @@ Set these in `deploy/.env`:
 | `CARPENTER_SFTP_TIMEZONE` | `UTC`          | Container timezone, such as `Europe/Berlin` |
 | `VERSION`                 | `latest`       | Image tag to run; `make build` makes `dev`  |
 
+The image's own users, such as `root`, and their user IDs are refused.
+
 Put the password in single quotes. Otherwise Compose treats `$` as the start of
 a variable and cuts the password short.
 
@@ -67,8 +69,11 @@ machines, change the port mapping in `deploy/compose.yml` to `2222:22`.
 | `sftp-data`      | `/home/<user>/data`   | Uploaded files                          |
 | `sftp-host-keys` | `/etc/ssh/keys`       | SSH host keys, generated on first start |
 
-Both survive restarts and upgrades. To start over with no files and new host
-keys:
+At every start, everything in `data` is given to the configured user and group
+ID. Keep that in mind when you mount a folder of the host there.
+
+Both volumes survive restarts and upgrades. To start over with no files and new
+host keys:
 
 ```bash
 docker compose -f deploy/compose.yml down -v
@@ -83,21 +88,19 @@ ssh-keygen -R '[localhost]:2222'
 
 ## Running without Compose
 
-The defaults above come from `deploy/compose.yml`, so a plain `docker run` needs
-every value:
+Only the password is required. The variables above work here too, except that
+the timezone is set with `TZ`:
 
 ```bash
 docker run -d --name sftpserver \
   -p 127.0.0.1:2222:22 \
-  -e CARPENTER_SFTP_USER=carpenter \
   -e CARPENTER_SFTP_PASSWORD='changeit' \
-  -e CARPENTER_SFTP_UID=1000 \
-  -e CARPENTER_SFTP_GID=1000 \
   ghcr.io/carpenter-softworks/sftpserver:dev
 ```
 
-Without volumes, files and host keys are lost when the container is removed. The
-timezone variable here is `TZ`.
+Without volumes, files and host keys are lost when the container is removed.
+`deploy/compose.yml` also takes every capability from the container that the
+server does not need; `docker run` leaves it Docker's defaults.
 
 ## Troubleshooting
 

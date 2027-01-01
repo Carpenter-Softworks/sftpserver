@@ -1,89 +1,51 @@
 #!/bin/sh
- 
-# Exit on any error
+# Creates the SFTP user from the environment, then starts sshd.
 set -e
- 
+
 : "${CARPENTER_SFTP_PASSWORD:?must be set and not empty}"
- 
-echo "Setting up Carpenter SFTP Server..."
- 
-# Create group unless the image already has one with this GID
-if ! getent group "$CARPENTER_SFTP_GID" >/dev/null 2>&1; then
-    addgroup -g "$CARPENTER_SFTP_GID" sftp
+user=${CARPENTER_SFTP_USER:-carpenter}
+uid=${CARPENTER_SFTP_UID:-1000}
+gid=${CARPENTER_SFTP_GID:-1000}
+home=/home/$user
+
+refuse() {
+    echo "$*" >&2
+    exit 1
+}
+
+[ "$uid" -gt 0 ] || refuse "CARPENTER_SFTP_UID must be a number above 0, not '$uid'"
+
+# After a restart the user exists already. Any other existing user belongs to
+# the image, such as root or sshd, and none of those has this home.
+entry=$(getent passwd "$user" | cut -d: -f3,6)
+if [ -z "$entry" ]; then
+    ! getent passwd "$uid" >/dev/null || refuse "CARPENTER_SFTP_UID $uid belongs to a user of the image"
+    # The image may have a group with this GID already
+    getent group "$gid" >/dev/null || addgroup -g "$gid" sftp
+    adduser -D -H -h "$home" -s /sbin/nologin -u "$uid" -G "$(getent group "$gid" | cut -d: -f1)" "$user"
+    # sshd_config admits this group only
+    addgroup "$user" sftpusers
+elif [ "$entry" != "$uid:$home" ]; then
+    refuse "CARPENTER_SFTP_USER '$user' is a user of the image; choose another name"
 fi
-SFTP_GROUP=$(getent group "$CARPENTER_SFTP_GID" | cut -d: -f1)
- 
-# Create user if it doesn't exist
-if ! getent passwd "$CARPENTER_SFTP_USER" >/dev/null 2>&1; then
-    adduser -D -u "$CARPENTER_SFTP_UID" -G "$SFTP_GROUP" -s /bin/sh "$CARPENTER_SFTP_USER"
-fi
- 
-# Set password for the user
-echo "$CARPENTER_SFTP_USER:$CARPENTER_SFTP_PASSWORD" | chpasswd
- 
-# Create home directory with proper chroot structure
-# For chroot to work, the chroot directory must be owned by root and not writable by the user
-mkdir -p "/home/$CARPENTER_SFTP_USER"
-chown root:root "/home/$CARPENTER_SFTP_USER"
-chmod 755 "/home/$CARPENTER_SFTP_USER"
- 
-# Create writable directories inside the chroot
-mkdir -p "/home/$CARPENTER_SFTP_USER/data"
-chown "$CARPENTER_SFTP_USER:$SFTP_GROUP" "/home/$CARPENTER_SFTP_USER/data"
-chmod 755 "/home/$CARPENTER_SFTP_USER/data"
- 
-# Fix ownership of all subdirectories under data (dynamically)
-# This handles any mounted volumes from the host that might be owned by root
-if [ -d "/home/$CARPENTER_SFTP_USER/data" ]; then
-    find "/home/$CARPENTER_SFTP_USER/data" -mindepth 1 -maxdepth 1 -type d -exec chown -R "$CARPENTER_SFTP_USER:$SFTP_GROUP" {} \;
-fi
- 
+
+printf '%s:%s\n' "$user" "$CARPENTER_SFTP_PASSWORD" | chpasswd
+
+# sshd requires that the chroot belongs to root, so users write to data/ only
+mkdir -p "$home/data"
+chown root:root "$home"
+chmod 755 "$home" "$home/data"
+
+# A mounted volume can hold files of other owners. -h changes a symlink itself
+# and not its target, which could be any file of the container.
+find "$home/data" \( ! -user "$uid" -o ! -group "$gid" \) -exec chown -h "$uid:$gid" {} +
+
 # Generate missing host keys; mount a volume here to keep them across containers
 mkdir -p /etc/ssh/keys
 for type in rsa ecdsa ed25519; do
-    key="/etc/ssh/keys/ssh_host_${type}_key"
+    key=/etc/ssh/keys/ssh_host_${type}_key
     [ -f "$key" ] || ssh-keygen -q -t "$type" -N '' -f "$key"
 done
- 
-# Write sshd_config to restrict user to SFTP only and chroot them
-cat > /etc/ssh/sshd_config << EOF
-Port 22
-Protocol 2
-HostKey /etc/ssh/keys/ssh_host_rsa_key
-HostKey /etc/ssh/keys/ssh_host_ecdsa_key
-HostKey /etc/ssh/keys/ssh_host_ed25519_key
-SyslogFacility AUTH
-LogLevel INFO
-LoginGraceTime 120
-PermitRootLogin no
-StrictModes yes
-PubkeyAuthentication no
-PasswordAuthentication yes
-PermitEmptyPasswords no
-ChallengeResponseAuthentication no
-X11Forwarding no
-PrintMotd no
-Subsystem sftp internal-sftp
-UseDNS no
-# Clients behind the published port share one source IP, so a few failed
-# logins would otherwise lock all of them out
-PerSourcePenalties no
- 
-# SFTP-only configuration
-Match User $CARPENTER_SFTP_USER
-    ForceCommand internal-sftp
-    ChrootDirectory /home/$CARPENTER_SFTP_USER
-    PasswordAuthentication yes
-    PermitTunnel no
-    AllowAgentForwarding no
-    AllowTcpForwarding no
-    X11Forwarding no
-EOF
- 
-echo "SSH configuration:"
-cat /etc/ssh/sshd_config
-echo "Checking SSH config..."
-/usr/sbin/sshd -t -f /etc/ssh/sshd_config
- 
-echo "Starting SSHD..."
+
+echo "Starting sshd for user $user ($uid:$gid)"
 exec /usr/sbin/sshd -D -e
