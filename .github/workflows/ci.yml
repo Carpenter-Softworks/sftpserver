@@ -1,0 +1,60 @@
+# Runs the gates on every pull request and on main. The release workflow calls
+# it too, so a release passes the same jobs.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request: # any base, so that a PR stacked on another branch runs too
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # lint-secrets reads the whole history
+      # devkit's Markdown gate needs Node 22.22.2 or later.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          check-latest: true # not an older 22.x that the runner has cached
+          package-manager-cache: false
+      # -k reports the failures of every gate, not only the first.
+      - run: make -k check lint-repo
+
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make test
+
+  # The scanner runs here and gets no secret: its releases were compromised once.
+  scan:
+    name: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make build scan

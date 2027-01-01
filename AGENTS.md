@@ -23,14 +23,21 @@ heading and that it has exactly one `**Status:**`, Accepted or Proposed.
 ## Gates
 
 - `make lint-repo`: the repository gates (`devkitw`, pins, decisions log,
-  secrets, Markdown). Run it before every commit. It needs Node and npm.
+  secrets, Markdown) and the three linters below. Run it before every commit.
+  It needs Node, npm and Docker.
+- `make lint-shell` (shellcheck, shfmt), `make lint-docker` (hadolint) and
+  `make lint-workflows` (actionlint, zizmor) run in containers, with versions
+  pinned in `docker/gates.Dockerfile`.
+- `make scan`: trivy fails on fixable HIGH and CRITICAL vulnerabilities in
+  `$(IMAGE)`, which must exist locally (`make build scan`). It needs Docker.
 - `make test`: builds the image and runs the integration tests. It needs
   Docker with Compose and an OpenSSH client, 8.4 or later. To run single cases,
   name them after `make build`: `tests/run.sh login_ok restart`. `IMAGE`
   selects another image; the Compose cases need it to be a tag of
   `ghcr.io/carpenter-softworks/sftpserver`.
-- `make gate`: both. Run it before a push. `make hooks` installs it as a push
-  hook, once per clone and after each devkit bump.
+- `make gate`: `make lint-repo` and `make test`. Run it before a push.
+  `make hooks` installs it as a push hook, once per clone and after each devkit
+  bump.
 
 ## Rules
 
