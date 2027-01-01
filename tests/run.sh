@@ -44,8 +44,8 @@ CASES=(login_ok login_wrong login_special no_shell no_forward_local
     users_invalid group_member sessions_end sessions_idle sessions_pending
     sessions_root sessions_stuck compose_users key_login key_only key_disabled
     key_refused key_format shared_home read_only user_set shared_folder
-    test_mode_no_limit mode_config production_login production_refused
-    production_users_file production_penalty compose_production
+    test_mode_no_limit test_mode_many_keys mode_config production_login
+    production_refused production_users_file production_penalty compose_production
     compose_production_hardening compose_shared_folder compose_upgrade compose_shipped
     "${SERIAL[@]}")
 
@@ -2167,7 +2167,24 @@ case_test_mode_no_limit() {
     start_logged "$c-named" "$TEST_MODE" "Starting sshd for: $LOGIN"
 }
 
-# Production mode changes six settings and nothing else, also for the users
+# A client offers all its keys before the password, and they use up the tries
+case_test_mode_many_keys() {
+    local c=$RUN_ID-test_mode_many_keys key=$TMP/test_mode_many_keys.key i out offered rc=0
+    # The first value of an option wins
+    local SSH_OPTS=(-v -o "PreferredAuthentications=publickey,password" "${KEY_OPTS[@]}")
+    for ((i = 1; i <= 20; i++)); do
+        make_key "$key$i" "$i"
+        SSH_OPTS+=(-i "$key$i")
+    done
+    server test_mode_many_keys
+    out=$(sftp_ls "$c" 2>&1) || rc=$?
+    echo "$out"
+    ((rc == 0)) || fail "$LOGIN cannot log in with the password after 20 keys"
+    offered=$(grep -c 'Offering public key' <<<"$out") || true
+    ((offered == 20)) || fail "the client offered $offered keys, not 20"
+}
+
+# Production mode changes seven settings and nothing else, also for the users
 # whom the Match block is about
 case_mode_config() {
     local c=$RUN_ID-mode_config user options config own in_test in_production differ line want
@@ -2187,11 +2204,11 @@ case_mode_config() {
         in_production=$(tr '[:upper:]' '[:lower:]' <<<"$config" | sort)
         differ=$(diff <(echo "$in_test") <(echo "$in_production")) || true
         differ=$(sed -n 's/^[<>] \([^ ]*\).*/\1/p' <<<"$differ" | sort -u | paste -sd ' ')
-        want='clientaliveinterval logingracetime maxstartups persourcemaxstartups persourcenetblocksize persourcepenalties'
+        want='clientaliveinterval logingracetime maxauthtries maxstartups persourcemaxstartups persourcenetblocksize persourcepenalties'
         [[ $differ == "$want" ]] ||
             fail "${user:-no user}: the settings that differ are '$differ', not '$want'"
         for line in "$own" 'persourcemaxstartups 20' 'persourcenetblocksize 32:64' 'maxstartups 100:30:100' \
-            'logingracetime 30' 'clientaliveinterval 60'; do
+            'maxauthtries 6' 'logingracetime 30' 'clientaliveinterval 60'; do
             grep -qxF "$line" <<<"$in_production" ||
                 fail "${user:-no user}: production mode has not '$line', but:"$'\n'"$(
                     grep "^${line%% *} " <<<"$in_production"
