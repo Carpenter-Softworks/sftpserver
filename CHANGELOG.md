@@ -16,8 +16,8 @@ All notable changes for users of the image are documented here. Versions follow
   (`--read-only`). `sftp-user set` changes both later.
 - Production mode, which `CARPENTER_SFTP_MODE=production` turns on. Too many
   failed logins block an address for a while, and the server does not start with
-  `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`, or without volumes. Test
-  mode stays the default.
+  `CARPENTER_SFTP_PASSWORD` or `CARPENTER_SFTP_USER`, without volumes, or with a
+  volume below `data` or a shared folder. Test mode stays the default.
 - `deploy/compose.production.yml` runs production mode, with a read-only root
   filesystem and limits on the processes and the log.
 - The container runs with a read-only root filesystem, if `/run` is a tmpfs and

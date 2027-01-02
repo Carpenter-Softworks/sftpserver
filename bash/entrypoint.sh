@@ -48,6 +48,13 @@ if [ "$mode" = production ]; then
     has_volume /etc/sftpserver || has_volume "$users" || missing="$missing /etc/sftpserver"
     has_volume /etc/ssh/keys || missing="$missing /etc/ssh/keys"
     [ -z "$missing" ] || refuse "Production mode needs volumes, or this is lost with the container:$missing"
+    # Only these two levels are root's: a user can put a link deeper down, and the
+    # next volume lands where it leads. The message leaves out the names there,
+    # because users choose them.
+    nested=$(awk 'split($2, dir, "/") > 4 && dir[2] == "home" && !seen[dir[3], dir[4]]++ {
+        printf " /home/%s/%s", dir[3], dir[4]
+    }' /proc/mounts)
+    [ -z "$nested" ] || refuse "Production mode refuses volumes below data or a shared folder, where users can redirect them with a link. Mount them next to data. Found below:$nested"
 fi
 
 # The variables own their user: every start writes its password

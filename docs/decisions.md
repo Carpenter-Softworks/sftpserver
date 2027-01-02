@@ -136,9 +136,11 @@ Decision: one variable, `CARPENTER_SFTP_MODE`, chooses between `test`, the
 default, and `production`. Production mode limits failed logins with OpenSSH's
 own penalties and the logins in progress per address. It refuses to start with
 the variables of the first user, or without volumes for the homes, the users and
-the host keys. Its first user comes from `sftp-user` or a mounted users file.
-What sshd does differently is in one short file, which includes the
-configuration of test mode. An unknown or empty mode stops the start.
+the host keys. It also refuses a volume below `data` or a shared folder, which a
+user could redirect with a link (ADR-1). Its first user comes from `sftp-user`
+or a mounted users file. What sshd does differently is in one short file, which
+includes the configuration of test mode. An unknown or empty mode stops the
+start.
 
 Each mode has a Compose file that stands alone, as a project with volumes of its
 own. The one for production publishes its port on all IPv4 addresses. It leaves
@@ -170,5 +172,8 @@ Rejected:
 Consequences: clients that share an address can lock each other out for a while.
 Users of one server share a user ID by default (ADR-1), so only the home
 separates them. One user can take all sessions, since OpenSSH has no limit per
-user. File transfers are not logged. A new reason for production mode to refuse
-a start needs a new major version, unless it fixes a vulnerability.
+user. File transfers are not logged. A volume that a link has already redirected
+is not noticed, since it is mounted where the link leads. A folder of the host
+with another file system that deep in it is refused, although no user can
+redirect that one. A new reason for production mode to refuse a start needs a
+new major version, unless it fixes a vulnerability.
