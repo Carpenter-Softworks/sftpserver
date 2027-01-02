@@ -70,6 +70,10 @@ In production mode the server does not start:
 - **without volumes** at `/home`, `/etc/sftpserver` and `/etc/ssh/keys`. The
   files, the users and the host keys would be lost with the container. Use named
   volumes or folders of the host.
+- **with a volume below `data` or below a shared folder,** such as at
+  `/home/alice/data/archive`. Mount it next to `data`: see [Homes and shared
+  files](#homes-and-shared-files). A folder of the host counts too if another
+  file system is mounted that deep in it.
 
 ### Failed logins
 
@@ -96,6 +100,10 @@ logs in within 30 seconds count too.
   that was used. The Compose file keeps the last 50 MB, and an update starts a
   new log. Let Docker send it elsewhere if you need it for longer.
 - **Limit what one user takes:** see [Limits](#limits).
+- **Give each user a user ID of their own.** They share one by default, so only
+  their homes separate them, and files do not show who uploaded them. Add a user
+  with `--uid N` for an ID of their own. Users who share a home, or a folder
+  that both can write to, need the same one.
 - **Check what users upload.** Programs that read the files should mount the
   volume with `:ro` and not follow links in it. A user can make links to any
   path.
@@ -435,7 +443,9 @@ other owners keep them: see [Stored data](#stored-data). A home itself and its
 **Never mount anything below `data` or below a shared folder, and never mount a
 folder that users could write to as a home.** The names in it can be a trap.
 With a link, a user sends the next volume to another place, such as over the
-users file. In a home, they can make sshd run a program of theirs.
+users file. In a home, they can make sshd run a program of theirs. Production
+mode refuses a volume that is mounted too deep, but it cannot tell when a link
+has already sent one elsewhere.
 
 ### The users file
 

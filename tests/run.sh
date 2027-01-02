@@ -2292,6 +2292,7 @@ case_production_refused() {
     local mode='CARPENTER_SFTP_MODE must be test or production, not'
     local way='is refused in production mode. Add users with: docker exec -it CONTAINER sftp-user add NAME'
     local volumes='Production mode needs volumes, or this is lost with the container:'
+    local nested='Production mode refuses volumes below data or a shared folder, where users can redirect them with a link. Mount them next to data. Found below:'
     local no_file='sftp-user: /etc/sftpserver/users is not a file' link=$RUN_ID-production_refused-link
     local all=("${VOLUMES[@]}")
 
@@ -2324,6 +2325,9 @@ case_production_refused() {
     docker run --rm --name "$link-prepare" --label "$LABEL" -v "$link:/v" --entrypoint ln "$IMAGE" -s /nowhere /v/users
     VOLUMES=(/home /etc/ssh/keys)
     run_production production_refused-link -v "$link:/etc/sftpserver"
+    # Next to data is fine, and deeper is not
+    VOLUMES=("${all[@]}" /home/alice/data/new /home/alice/data/old /home/bob/shared /home/bob/shared/new)
+    run_production production_refused-nested
     VOLUMES=()
     run_production production_refused-none
 
@@ -2338,6 +2342,10 @@ case_production_refused() {
     production_refusal production_refused-tmpfs "$volumes /home" || bad=1
     production_refusal production_refused-folder "$no_file" /etc/sftpserver/users || bad=1
     production_refusal production_refused-link "$no_file" /etc/sftpserver/users || bad=1
+    # Each folder once, in any order
+    production_refusal production_refused-nested "$nested( (/home/alice/data|/home/bob/shared)){2}" \
+        /home/alice /home/alice/data /home/alice/data/new /home/alice/data/old \
+        /home/bob /home/bob/shared /home/bob/shared/new || bad=1
     for path in "${all[@]}"; do
         production_refusal "production_refused-no${path//\//-}" "$volumes $path" || bad=1
     done
