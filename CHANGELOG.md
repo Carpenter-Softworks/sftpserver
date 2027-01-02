@@ -3,7 +3,7 @@
 All notable changes for users of the image are documented here. Versions follow
 [semantic versioning](https://semver.org).
 
-## Unreleased
+## [2.0.0]
 
 ### Added
 

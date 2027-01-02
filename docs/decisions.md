@@ -8,7 +8,7 @@ watched; it does not check the section layout.
 
 ## ADR-1: Users share data by sharing a home
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2027-01-01
 
 Context: 2.0.0 adds multiple users, and some of them have to work on the same
@@ -78,7 +78,7 @@ confirms that a GUI of our own still beats pointing users to an existing server.
 
 ## ADR-3: One file holds the users, and the variables own the first one
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2027-01-01
 
 Context: 2.0.0 keeps its users in one file on a volume, which a command changes
@@ -88,9 +88,10 @@ variables can disagree.
 
 Decision: while `CARPENTER_SFTP_PASSWORD` is set, every start writes it to the
 file for `CARPENTER_SFTP_USER`, and the command refuses to change that password
-or to remove that user. Without the variable, the file alone counts.
-`CARPENTER_SFTP_UID` and `CARPENTER_SFTP_GID` are settings of the whole server
-and not part of the file, where a user may have an ID of their own.
+or to remove that user. Without the variable, and so always in production mode
+(ADR-4), the file alone counts. `CARPENTER_SFTP_UID` and `CARPENTER_SFTP_GID`
+are settings of the whole server and not part of the file, where a user may have
+an ID of their own.
 
 The file has one setting per line below each user, and the command keeps the
 comments in it. The account files and the authorized keys are generated from it
@@ -116,13 +117,15 @@ Rejected:
   the account files one after the other.
 
 Consequences: whoever runs the command sees a conflict at once, while a start
-overwrites the password silently. A program that manages the users, such as the
-GUI of 3.0.0, cannot change the password of the variables' user or remove them
-until the password variable is gone.
+overwrites the password silently. A changed `CARPENTER_SFTP_USER` adds a user.
+With the file on a volume, the old one can still log in until they are disabled
+or removed. A program that manages the users, such as the GUI of 3.0.0, cannot
+change the password of the variables' user or remove them until the password
+variable is gone.
 
 ## ADR-4: Production is a mode of the same image, and tests are the default
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2027-01-01
 
 Context: the image was made for integration tests. They need a server from one
